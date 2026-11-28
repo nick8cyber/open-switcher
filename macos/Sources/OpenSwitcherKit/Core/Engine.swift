@@ -1397,7 +1397,15 @@ public final class Engine {
             // Префиксы команд/упоминаний/путей при пустом буфере ('/plan', '@nick', '#tag', '$var'):
             // помечают следующий за ними токен как не-слово до пробела/Enter
             let isSlashPrefix = (code == KeyCodeMap.slash && !shift && buf.count == 0)
-            let isMentionOrTagPrefix = (shift && buf.count == 0 && (code == 0x13 /* @ */ || code == 0x14 /* # */ || code == 0x15 /* $ */))
+            // Открывающая скобка/кавычка при пустом буфере ('(', '[', '"', '«'): граница слова остаётся
+            // чистой — работают '(да)', '(не надо)' и ретро-флип '(а ты)' (v1.3.1)
+            var isOpeningMark = false
+            if !cmdMods && shift && buf.count == 0, let gl = effectiveCurrentLayout(),
+               let ch = LayoutService.renderKey(gl, KeyRec(code, shift, false)) {
+                isOpeningMark = ch == "(" || ch == "[" || ch == "\"" || ch == "«"
+            }
+            let isMentionOrTagPrefix = !isOpeningMark &&
+                (shift && buf.count == 0 && (code == 0x13 /* @ */ || code == 0x14 /* # */ || code == 0x15 /* $ */))
             if isSlashPrefix || isMentionOrTagPrefix {
                 wordTainted = true
             }
@@ -1455,10 +1463,13 @@ public final class Engine {
             if cmdMods && undoPending {
                 undoTailBroken = true
             }
-            if plainSpace {
+            // Shift+Space (задержанный мизинец на Shift) — тоже чистая граница слова (v1.3.1)
+            let shiftSpace = code == KeyCodeMap.space && shift && !cmdMods
+            if plainSpace || shiftSpace {
                 wordTainted = false
             }
-            boundaryClean = plainSpace
+            let keepCleanForOpening = isOpeningMark && bufWas == 0 && boundaryClean
+            boundaryClean = plainSpace || shiftSpace || keepCleanForOpening
             buf.clear()
 
             if converted { return false }
@@ -1798,160 +1809,26 @@ public final class Engine {
             }
         }
 
-        // Порог минимальной длины (s.minWordLen, по умолчанию 3) + закрытый белый список частых 2-буквенных слов
-        if !manual && !acceptedWord && word.count < s.minWordLen {
-            let allowedEnd: Bool
-            if (resendKey == KeyCodeMap.space || resendKey == KeyCodeMap.enter) && !resendShift {
-                allowedEnd = true
-            } else if resendKey != 0 {
-                allowedEnd = (resendKey == KeyCodeMap.comma || resendKey == KeyCodeMap.period ||
-                              (resendShift && resendKey == 0x12 /* 1 = ! */) ||
-                              (resendShift && (resendKey == 0x1A /* 7 = ? */ || resendKey == KeyCodeMap.slash /* ? */)) ||
-                              resendKey == KeyCodeMap.semicolon || resendKey == KeyCodeMap.quote)
-            } else {
-                allowedEnd = false
-            }
-            let bestCore = LanguageTables.lettersOnly(best.text)
-            if !(word.count == 2 && wordStartClean && allowedEnd &&
-                 WordDict.isAllowedTwoLetterAuto(curText: cur.text, bestCore: bestCore, curLang: cur.lang, bestLang: best.lang)) {
-                logLine("convert skip: below minWordLen ('\(cur.text)' -> '\(best.text)')")
-                return false
-            }
-        }
-
-        let curCoreLetters = LanguageTables.lettersOnly(cur.text)
-        // РУ -> EN короткие слова
-        if !manual && !acceptedWord && cur.lang == 0 && best.lang == 1 && word.count < 5 &&
-            (word.count < 3 || WordDict.has(curCoreLetters, 0)) {
-            logLine("convert skip: ru->en short ('\(cur.text)' -> '\(best.text)')")
-            return false
-        }
-
-        // РУ -> EN защита любого реального/возможного русского слова
-        if !manual && !acceptedWord && cur.lang == 0 && best.lang == 1 &&
-            (WordDict.has(curCoreLetters, 0) || LanguageTables.possibleWord(curCoreLetters, 0)) {
-            logLine("convert skip: ru->en real ('\(cur.text)' -> '\(best.text)')")
-            return false
-        }
-
         if !manual && !acceptedWord && Engine.ms() < noFlipUntil {
             logLine("convert skip: cool-down")
             return false
         }
 
-        var bestText = best.text
-        var fuzzyNeighbor: (neighbor: String, dist: Int)? = nil
-        if !manual && !acceptedWord {
-            if let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
-               bestText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) {
-                let alt = String(bestText.dropLast()) + String(pc)
-                let altCore = LanguageTables.lettersOnly(alt)
-                let baseCore = LanguageTables.lettersOnly(bestText)
-                let altValid = WordDict.has(altCore, best.lang) ||
-                    (altCore.count >= 3 && LanguageTables.possibleWord(altCore, best.lang))
-                let baseValid = WordDict.has(baseCore, best.lang) ||
-                    (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, best.lang))
-                let altDict = WordDict.has(altCore, best.lang), baseDict = WordDict.has(baseCore, best.lang)
-                if altValid && (!baseValid || (altDict && !baseDict)) { bestText = alt }
-            }
-            let core = LanguageTables.lettersOnly(bestText)
-            if !WordDict.has(core, best.lang) &&
-                (core.count < 3 || !LanguageTables.possibleWord(core, best.lang)) {
-                let curCore = LanguageTables.lettersOnly(cur.text)
-                if core.count >= 4,
-                   !WordDict.has(curCore, cur.lang),
-                   !(curCore.count >= 3 && LanguageTables.possibleWord(curCore, cur.lang)) {
-                    fuzzyNeighbor = WordDict.dictNeighbor(core, best.lang, maxSubs: 2)
-                }
-                guard let fuzzy = fuzzyNeighbor else {
-                    logLine("convert skip: target-not-in-dict ('\(bestText)')")
-                    return false
-                }
-                logLine("convert: fuzzy-target ('\(bestText)' ≈ '\(fuzzy.neighbor)' dist\(fuzzy.dist))")
-            }
-        }
-
-        if !manual && !Engine.targetShapeOk(bestText) {
-            logLine("convert skip: target-not-letters ('\(bestText)')")
+        // v1.3.1: все алгоритмические ворота — в чистой детерминированной Engine.evaluateWord
+        // (одна функция для движка и тестов; паритет с Engine.EvaluateWord в Engine.cs)
+        let decision = Engine.evaluateWord(word, curText: cur.text, curLang: cur.lang, curScore: cur.score,
+                                           bestText: best.text, bestLang: best.lang, bestScore: best.score,
+                                           resendKey: resendKey, resendShift: resendShift,
+                                           wordStartClean: wordStartClean, manual: manual,
+                                           acceptedWord: acceptedWord, minWordLen: s.minWordLen,
+                                           sensitivity: s.sensitivity)
+        for note in decision.notes { logLine(note) }
+        if !decision.convert {
+            logLine("convert skip: \(decision.reason)")
             return false
         }
-
-        var pass = LanguageTables.shouldConvert(curText: cur.text, curLang: cur.lang, curScore: cur.score,
-                                                bestText: bestText, bestLang: best.lang, bestScore: best.score,
-                                                sensitivity: s.sensitivity)
-        if !pass && acceptedWord && bestText == LanguageTables.lettersOnly(bestText) {
-            pass = true
-        }
-
+        let bestText = decision.bestText
         let bestCore = LanguageTables.lettersOnly(bestText)
-        let curCore = LanguageTables.lettersOnly(cur.text)
-
-        // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
-        // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
-        if !manual && cur.lang == 1 && Self.isAllCapsAcronym(word) {
-            let hasEnVowel = curCore.lowercased().contains(where: { "aeiou".contains($0) })
-            let isRuCapsWord = word.count >= 3 && best.lang == 0 && !hasEnVowel &&
-                fuzzyNeighbor == nil && !WordDict.has(curCore, 1) && WordDict.hasCore(bestCore, 0)
-            if !isRuCapsWord {
-                logLine("convert skip: all-caps acronym ('\(cur.text)')")
-                return false
-            }
-            logLine("convert: ru all-caps word ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if !manual && !acceptedWord && cur.lang == 1 && Engine.isDomainOrFileName(cur.text) {
-            logLine("convert skip: domain/filename ('\(cur.text)')")
-            return false
-        }
-
-        // P0-2: Защита английских слов со знаками препинания ("here.", "it.", "her,", "keys.", "vs."):
-        // если набранное английское ядро — валидное слово в словаре, не переключаем на русский
-        if !manual && !acceptedWord && cur.lang == 1 && best.lang == 0 && WordDict.has(curCore, 1) {
-            logLine("convert skip: en-word with punctuation ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
-
-        if !manual && !acceptedWord && cur.lang == 1 && cur.text.contains("-") {
-            let parts = cur.text.split(separator: "-")
-            if parts.count >= 2 && parts.allSatisfy({ WordDict.has(String($0), 1) }) {
-                logLine("convert skip: en compound word ('\(cur.text)')")
-                return false
-            }
-        }
-
-        // dict-over-score разрешён ТОЛЬКО для чистого основного словаря (hasCore),
-        // чтобы шум из 350k субтитров (Huge) не пробивал скоринг в одиночку
-        if !pass && !acceptedWord && WordDict.hasCore(bestCore, best.lang) && !WordDict.has(curCore, cur.lang) {
-            pass = true
-            logLine("convert: dict-over-score ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if !pass && !acceptedWord && cur.lang == 1 && best.lang == 0 &&
-            cur.text.contains(where: { ",.;'".contains($0) }) &&
-            bestText == bestCore &&
-            LanguageTables.possibleWord(bestCore, 0) &&
-            !WordDict.has(curCore, 1) &&
-            bestCore.count >= 5 {
-            pass = true
-            logLine("convert: punct-twin signal ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if pass && !acceptedWord && !WordDict.has(bestCore, best.lang) {
-            let need = ((fuzzyNeighbor?.dist ?? 2) == 1 ? 1 : 2) * LanguageTables.baseMargin / max(0.3, s.sensitivity)
-            if best.score - cur.score < need {
-                logLine("convert skip: non-dict margin ('\(cur.text)' -> '\(bestText)')")
-                return false
-            }
-        }
-
-        if pass && !acceptedWord && WordDict.has(curCore, cur.lang) && !WordDict.has(bestCore, best.lang) {
-            logLine("convert skip: cur-in-dict, target-not ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
-        if !pass {
-            logLine("convert skip: score ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
 
         if Engine.ms() - lastPasteAt < 0.35 {
             logLine("convert skip: paste settle window")
@@ -2059,10 +1936,313 @@ public final class Engine {
         return true
     }
 
+    // ------------------------------------------------------------------ v1.3.1: чистое ядро решения
+
+    /// Решение по слову, принятое чистой функцией `evaluateWord` (без побочных эффектов).
+    public struct WordDecision {
+        /// Конвертировать ли слово.
+        public var convert: Bool
+        /// Причина отказа (для лога `convert skip: …`) или `CONVERT`.
+        public var reason: String
+        /// Итоговый текст цели (с учётом хвоста-двойника / многоточия).
+        public var bestText: String
+        /// Словарный сосед цели (умный режим), если цель несловарная.
+        public var fuzzy: (neighbor: String, dist: Int)?
+        /// Промежуточные пометки для лога (`dict-over-score`, `fuzzy-target`, …).
+        public var notes: [String]
+    }
+
+    /// Хвосты английских сокращений с апострофом (`don't`, `it's`, `you're`, `we'll`).
+    static let enContractionTails = ["'s", "'t", "'m", "'d", "'re", "'ve", "'ll"]
+
+    /// Продуктивные окончания русских словоформ на «-ю» (`играю`, `знаю`, `делаю`, `стою`, `люблю`).
+    static let ruYuEndings = ["аю", "яю", "ею", "ию", "ою", "ую", "ью", "лю", "рю", "ню"]
+
+    /// Закрытый список реальных TLD и файловых расширений (v1.3.1, `KNOWN_EXTS`).
+    /// Всё, что не в списке ('c.lf' = «сюда», 'k.lb' = «люди»), — НЕ домен и НЕ файл.
+    static let knownExts: Set<String> = [
+        // TLD
+        "com", "org", "net", "edu", "gov", "io", "ai", "dev", "app", "co", "me", "ru", "su", "by", "kz", "ua",
+        "uk", "de", "fr", "nl", "eu", "us", "ca", "au", "jp", "cn", "in", "br", "it", "es", "pl", "cz", "ch", "se",
+        "no", "fi", "dk", "be", "at", "il", "tr", "kr", "tw", "hk", "sg", "nz", "xyz", "top", "pro", "info", "biz",
+        "tech", "cloud", "online", "site", "store", "blog", "gg", "tv", "cc", "ly", "gl", "to", "fm", "sh", "rs",
+        // расширения файлов
+        "py", "js", "ts", "jsx", "tsx", "cs", "swift", "go", "rb", "php", "java", "kt", "kts", "c", "h", "cpp",
+        "hpp", "m", "mm", "sql", "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "less",
+        "md", "txt", "log", "ini", "cfg", "conf", "env", "lock", "plist", "sln", "csproj", "xcodeproj", "gradle",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "zip", "tar", "gz", "tgz", "7z", "rar",
+        "dmg", "pkg", "exe", "dll", "so", "dylib", "apk", "ipa", "deb", "rpm", "iso", "img", "bin",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns", "mp3", "wav", "ogg", "flac", "mp4", "mov", "mkv",
+        "avi", "webm", "ttf", "otf", "woff", "woff2", "pem", "crt", "key", "pub", "cer", "p12", "pfx", "bak", "tmp",
+    ]
+
+    /// Правдоподобная английская «поверхность» набранного: чистые буквы, EN-сокращение с апострофом
+    /// при чисто буквенной основе (`don't`, `it's`) или знаки `,.;'?` СТРОГО в хвосте (`here.`, `her,`).
+    /// Знак-двойник в начале/середине (`,elm`, `to\``, `c.lf`) — это русский текст, не EN-слово.
+    public static func isPlausibleEnSurface(_ curText: String, _ curCore: String) -> Bool {
+        if curText == curCore { return true }
+        let low = curText.lowercased()
+        for tail in enContractionTails where low.hasSuffix(tail) {
+            let stem = String(curText.dropLast(tail.count))
+            if !stem.isEmpty && LanguageTables.lettersOnly(stem) == stem { return true }
+        }
+        if !curCore.isEmpty && curText.hasPrefix(curCore) {
+            let rest = curText.dropFirst(curCore.count)
+            if !rest.isEmpty && rest.allSatisfy({ ",.;'?".contains($0) }) { return true }
+        }
+        return false
+    }
+
+    /// Явная защита EN-сокращений (`don't`, `it's`, `can't`, `let's`): основа или ядро — в словаре EN.
+    static func isProtectedEnContraction(_ curText: String, _ curCore: String) -> Bool {
+        let low = curText.lowercased()
+        guard enContractionTails.contains(where: { low.hasSuffix($0) }),
+              let ap = curText.lastIndex(of: "'") else { return false }
+        let stem = String(curText[..<ap])
+        guard !stem.isEmpty, LanguageTables.lettersOnly(stem) == stem else { return false }
+        return WordDict.has(stem, 1) || WordDict.has(curCore, 1)
+    }
+
+    static func hasProductiveRuYuEnding(_ core: String) -> Bool {
+        let low = core.lowercased()
+        return ruYuEndings.contains(where: { low.hasSuffix($0) })
+    }
+
+    /// Разрешённый разделитель после 2-буквенного слова: пробел/Enter, `!`, `?`, голый `/`
+    /// (= русская `.`: 'lf/' -> «да.»), `)` и `"`.
+    static func twoLetterAllowedEnd(_ resendKey: Int, _ resendShift: Bool) -> Bool {
+        if (resendKey == KeyCodeMap.space || resendKey == KeyCodeMap.enter) && !resendShift { return true }
+        if resendKey == 0 { return false }
+        if resendKey == KeyCodeMap.slash && !resendShift { return true }      // '/' = русская '.'
+        if resendShift && resendKey == 0x1D /* 0 = ) */ { return true }
+        return resendKey == KeyCodeMap.comma || resendKey == KeyCodeMap.period ||
+            (resendShift && resendKey == 0x12 /* 1 = ! */) ||
+            (resendShift && (resendKey == 0x1A /* 7 = ? */ || resendKey == KeyCodeMap.slash /* ? */)) ||
+            resendKey == KeyCodeMap.semicolon || resendKey == KeyCodeMap.quote /* Shift = " */
+    }
+
+    /// Хвост-двойник и многоточие (v1.3.1, общий для авто- и ручного флипа):
+    /// - EN -> RU `..`/`...`: 'ghbdtn...' -> «привет...», если основа словарная/возможная;
+    /// - EN -> RU одиночные `, ; '` (б/ж/э): знак, если основа с буквой НЕсловарная ('crkjybhjdfk,' -> «склонировал,»);
+    /// - EN -> RU одиночная `.` (ю): буква «ю» остаётся только у словарных форм или продуктивных окончаний (-аю, -ую…);
+    /// - RU -> EN хвост `бюжэ`: знак `,.;'`, если `altCore` в словаре EN, а основа — нет.
+    public static func applyPunctTail(_ word: [KeyRec], curText: String, curLang: Int,
+                                      bestText: String, bestLang: Int) -> String {
+        if curLang == 1 && bestLang == 0 && curText.hasSuffix("..") {
+            let dots = curText.hasSuffix("...") ? 3 : 2
+            guard bestText.count > dots else { return bestText }
+            let stem = String(bestText.dropLast(dots))
+            let stemCore = LanguageTables.lettersOnly(stem)
+            if WordDict.has(stemCore, 0) || (stemCore.count >= 3 && LanguageTables.possibleWord(stemCore, 0)) {
+                return stem + String(repeating: ".", count: dots)
+            }
+            return bestText
+        }
+        guard let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
+              bestText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) else { return bestText }
+        let alt = String(bestText.dropLast()) + String(pc)
+        let altCore = LanguageTables.lettersOnly(alt)
+        let baseCore = LanguageTables.lettersOnly(bestText)
+        if curLang == 1 && bestLang == 0 {
+            let altDict = WordDict.has(altCore, 0), baseDict = WordDict.has(baseCore, 0)
+            let altValid = altDict || (altCore.count >= 3 && LanguageTables.possibleWord(altCore, 0))
+            let baseValid: Bool
+            if pc == "." {
+                baseValid = baseDict || (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, 0) &&
+                                         hasProductiveRuYuEnding(baseCore))
+            } else {
+                // несловарные русские формы не оканчиваются на б/ж/э
+                baseValid = baseDict
+            }
+            if altValid && (!baseValid || (altDict && !baseDict)) { return alt }
+            return bestText
+        }
+        if curLang == 0 && bestLang == 1 {
+            if WordDict.has(altCore, 1) && !WordDict.has(baseCore, 1) { return alt }
+            return bestText
+        }
+        return bestText
+    }
+
+    /// Чистая детерминированная оценка слова (v1.3.1): все ворота детектора без побочных эффектов.
+    /// Вызывается из `tryConvertWord`; кулдаун, лок, learned-списки и инжекция остаются снаружи.
+    public static func evaluateWord(_ word: [KeyRec], curText: String, curLang: Int, curScore: Double,
+                                    bestText inBestText: String, bestLang: Int, bestScore: Double,
+                                    resendKey: Int, resendShift: Bool, wordStartClean: Bool,
+                                    manual: Bool, acceptedWord: Bool, minWordLen: Int,
+                                    sensitivity: Double) -> WordDecision {
+        var d = WordDecision(convert: false, reason: "", bestText: inBestText, fuzzy: nil, notes: [])
+        let gated = !manual && !acceptedWord
+
+        // Порог минимальной длины + закрытый белый список частых 2-буквенных слов
+        if gated && word.count < minWordLen {
+            let bestCore0 = LanguageTables.lettersOnly(inBestText)
+            if !(word.count == 2 && wordStartClean && twoLetterAllowedEnd(resendKey, resendShift) &&
+                 WordDict.isAllowedTwoLetterAuto(curText: curText, bestCore: bestCore0, curLang: curLang, bestLang: bestLang)) {
+                d.reason = "below minWordLen ('\(curText)' -> '\(inBestText)')"
+                return d
+            }
+        }
+
+        let curCore = LanguageTables.lettersOnly(curText)
+
+        // EN-сокращения с апострофом ('don't', 'it's', 'can't', 'let's')
+        if gated && curLang == 1 && isProtectedEnContraction(curText, curCore) {
+            d.reason = "en-contraction ('\(curText)')"
+            return d
+        }
+
+        // РУ -> EN короткие слова
+        if gated && curLang == 0 && bestLang == 1 && word.count < 5 &&
+            (word.count < 3 || WordDict.has(curCore, 0)) {
+            d.reason = "ru->en short ('\(curText)' -> '\(inBestText)')"
+            return d
+        }
+
+        // РУ -> EN: защищаем ТОЛЬКО реальные слова словаря (Запрет №3: никакого possibleWord набранного)
+        if gated && curLang == 0 && bestLang == 1 && WordDict.has(curCore, 0) {
+            d.reason = "ru->en real ('\(curText)' -> '\(inBestText)')"
+            return d
+        }
+
+        // Поверхность набранного и членство в словарях (одни и те же флаги во всех воротах ниже)
+        let curSurfaceOk: Bool
+        if curLang == 1 {
+            curSurfaceOk = isPlausibleEnSurface(curText, curCore)
+        } else {
+            curSurfaceOk = curText == curCore || (curText.hasPrefix(curCore) && curText.count == curCore.count + 1)
+        }
+        let curInCore = curSurfaceOk && WordDict.hasCore(curCore, curLang)
+        let curInAnyDict = curSurfaceOk && WordDict.has(curCore, curLang)
+
+        if gated {
+            d.bestText = applyPunctTail(word, curText: curText, curLang: curLang, bestText: inBestText, bestLang: bestLang)
+            let core = LanguageTables.lettersOnly(d.bestText)
+            // Цель: словарь; несловарная «возможная» форма — ТОЛЬКО для русской цели (морфология).
+            // Для английской цели — словарь или словарный сосед (иначе 'мышку' -> 'vsire').
+            let targetValid = WordDict.has(core, bestLang) ||
+                (bestLang == 0 && core.count >= 3 && LanguageTables.possibleWord(core, 0))
+            if !targetValid {
+                if core.count >= 4 && !curInAnyDict &&
+                    !(curSurfaceOk && curCore.count >= 3 && LanguageTables.possibleWord(curCore, curLang)) {
+                    d.fuzzy = WordDict.dictNeighbor(core, bestLang, maxSubs: 2)
+                }
+                guard let fz = d.fuzzy else {
+                    d.reason = "target-not-in-dict ('\(d.bestText)')"
+                    return d
+                }
+                d.notes.append("convert: fuzzy-target ('\(d.bestText)' ≈ '\(fz.neighbor)' dist\(fz.dist))")
+            }
+        }
+
+        let bestText = d.bestText
+        if !manual && !targetShapeOk(bestText) {
+            d.reason = "target-not-letters ('\(bestText)')"
+            return d
+        }
+
+        let bestCore = LanguageTables.lettersOnly(bestText)
+        let bestScoreEff = bestText == inBestText ? bestScore : LanguageTables.score(bestCore, bestLang)
+
+        var pass = LanguageTables.shouldConvert(curText: curText, curLang: curLang, curScore: curScore,
+                                                bestText: bestCore, bestLang: bestLang, bestScore: bestScoreEff,
+                                                sensitivity: sensitivity)
+        if !pass && acceptedWord && bestText == bestCore {
+            pass = true
+        }
+
+        // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
+        // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
+        if !manual && curLang == 1 && isAllCapsAcronym(word) {
+            let hasEnVowel = curCore.lowercased().contains(where: { "aeiou".contains($0) })
+            let isRuCapsWord = word.count >= 3 && bestLang == 0 && !hasEnVowel &&
+                d.fuzzy == nil && !curInAnyDict && WordDict.hasCore(bestCore, 0)
+            if !isRuCapsWord {
+                d.reason = "all-caps acronym ('\(curText)')"
+                return d
+            }
+            d.notes.append("convert: ru all-caps word ('\(curText)' -> '\(bestText)')")
+        }
+
+        if gated && curLang == 1 && isDomainOrFileName(curText, bestCore: bestCore) {
+            d.reason = "domain/filename ('\(curText)')"
+            return d
+        }
+
+        // Защита EN-слов: ядро EN — всегда ('here.', 'her,', 'herb'); Huge EN — только если
+        // цель НЕ из ядра RU ('cerf' -> «сука», ',elm' -> «будь» конвертируются)
+        if gated && curLang == 1 && bestLang == 0 {
+            if curInCore {
+                d.reason = "en-word protected ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+            if curInAnyDict && !WordDict.hasCore(bestCore, 0) {
+                d.reason = "en-word protected (huge) ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+        }
+
+        if gated && curLang == 1 && curText.contains("-") {
+            let parts = curText.split(separator: "-")
+            if parts.count >= 2 && parts.allSatisfy({ WordDict.has(String($0), 1) }) {
+                d.reason = "en compound word ('\(curText)')"
+                return d
+            }
+        }
+
+        // dict-over-score: цель из ядра словаря против набранного вне ядра
+        if !pass && !acceptedWord && WordDict.hasCore(bestCore, bestLang) && !curInCore {
+            pass = true
+            d.notes.append("convert: dict-over-score ('\(curText)' -> '\(bestText)')")
+        }
+
+        // Huge dict-over-score (350k WordDataHuge): цель от 4 букв в словаре, набранное — ни в одном
+        // словаре, у цели есть гласная и разумный скор по чистому ядру ('сфддифсл' -> 'callback')
+        if !pass && !acceptedWord && bestCore.count >= 4 && WordDict.has(bestCore, bestLang) && !curInAnyDict &&
+            LanguageTables.hasVowel(bestCore, bestLang) && bestScoreEff >= -0.75 && bestScoreEff >= curScore - 0.15 {
+            pass = true
+            d.notes.append("convert: huge dict-over-score ('\(curText)' -> '\(bestText)')")
+        }
+
+        if !pass && !acceptedWord && curLang == 1 && bestLang == 0 &&
+            curText.contains(where: { ",.;'".contains($0) }) &&
+            bestText == bestCore &&
+            LanguageTables.possibleWord(bestCore, 0) &&
+            !curInAnyDict &&
+            bestCore.count >= 5 {
+            pass = true
+            d.notes.append("convert: punct-twin signal ('\(curText)' -> '\(bestText)')")
+        }
+
+        if pass && !acceptedWord && !WordDict.has(bestCore, bestLang) {
+            let need = ((d.fuzzy?.dist ?? 2) == 1 ? 1 : 2) * LanguageTables.baseMargin / max(0.3, sensitivity)
+            if bestScoreEff - curScore < need {
+                d.reason = "non-dict margin ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+        }
+
+        if pass && !acceptedWord && curInAnyDict && !WordDict.has(bestCore, bestLang) {
+            d.reason = "cur-in-dict, target-not ('\(curText)' -> '\(bestText)')"
+            return d
+        }
+        if !pass {
+            d.reason = "score ('\(curText)' -> '\(bestText)')"
+            return d
+        }
+        d.convert = true
+        d.reason = "CONVERT"
+        return d
+    }
+
     public static func targetShapeOk(_ t: String) -> Bool {
         let core = LanguageTables.lettersOnly(t)
         if core.isEmpty { return false }
         if t == core || (t.count == core.count + 1 && t.hasPrefix(core)) {
+            return true
+        }
+        // Многоточие после слова: «привет..», «привет...» (v1.3.1)
+        if t == core + ".." || t == core + "..." {
             return true
         }
         // Разрешаем дефисные слова: "какой-то", "из-за", "кто-нибудь" (P1-3)
@@ -2077,15 +2257,19 @@ public final class Engine {
         return false
     }
 
-    public static func isDomainOrFileName(_ text: String) -> Bool {
+    /// Домен или имя файла: хвост после последней точки — из закрытого списка `knownExts`.
+    /// Однобуквенные Си-расширения (`.c`, `.h`, `.m`) — файл ТОЛЬКО если `bestCore` не из ядра
+    /// русского словаря ('main.c' — файл, 'gk.c' = «плюс» — слово).
+    public static func isDomainOrFileName(_ text: String, bestCore: String = "") -> Bool {
         guard text.contains(".") else { return false }
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { return false }
         for (i, p) in parts.enumerated() {
             if p.isEmpty { return false }
             if i == parts.count - 1 {
-                if p.count < 1 || p.count > 6 { return false }
-                if !p.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") }) { return false }
+                let ext = p.lowercased()
+                if !knownExts.contains(ext) { return false }
+                if ext.count == 1 && !bestCore.isEmpty && WordDict.hasCore(bestCore, 0) { return false }
             } else {
                 if !p.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }) { return false }
             }
@@ -2302,20 +2486,10 @@ public final class Engine {
 
         let curLayoutObj = layouts.first(where: { $0.id == cur.layoutID })
         let bestLayoutObj = layouts.first(where: { $0.id == best.layoutID })
-        // P2-5: правило хвостового знака-двойника и в ручном флипе ('ghbdtn,' -> 'привет,')
-        var targetText = best.text
-        if let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
-           targetText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) {
-            let alt = String(targetText.dropLast()) + String(pc)
-            let altCore = LanguageTables.lettersOnly(alt)
-            let baseCore = LanguageTables.lettersOnly(targetText)
-            let altValid = WordDict.has(altCore, best.lang) ||
-                (altCore.count >= 3 && LanguageTables.possibleWord(altCore, best.lang))
-            let baseValid = WordDict.has(baseCore, best.lang) ||
-                (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, best.lang))
-            let altDict = WordDict.has(altCore, best.lang), baseDict = WordDict.has(baseCore, best.lang)
-            if altValid && (!baseValid || (altDict && !baseDict)) { targetText = alt }
-        }
+        // P2-5: правило хвостового знака-двойника и многоточия и в ручном флипе
+        // ('ghbdtn,' -> 'привет,', 'ghbdtn...' -> 'привет...'; общий Engine.applyPunctTail, v1.3.1)
+        let targetText = Engine.applyPunctTail(word, curText: cur.text, curLang: cur.lang,
+                                               bestText: best.text, bestLang: best.lang)
         let trailLen = trailSepKey != 0 ? 1 : 0
         let trailTyped = trailSepKey != 0 ? TextConverter.renderKeyChar(keyCode: trailSepKey, shift: trailSepShift, layout: curLayoutObj) : ""
         let trailSent = Engine.sepInLayout(trailSepKey, trailSepShift, bestLayoutObj, trailTyped)
