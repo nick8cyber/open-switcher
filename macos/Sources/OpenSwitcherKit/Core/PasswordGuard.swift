@@ -45,8 +45,7 @@ public enum PasswordGuard {
     public static func focusedTextAndCaret() -> (text: String, caret: Int?, hasSelection: Bool)? {
         dispatchPrecondition(condition: .onQueue(.main))
         guard let axEl = focusedElementOnMain(),
-              let (targetEl, text) = readTextElementAndValue(axEl),
-              !text.isEmpty else { return nil }
+              let (targetEl, text) = readTextElementAndValue(axEl) else { return nil }
 
         var caret: Int? = nil
         var hasSel = false
@@ -59,6 +58,9 @@ public enum PasswordGuard {
                 hasSel = r.length > 0
                 caret = r.location + r.length
             }
+        }
+        if text.isEmpty && caret == nil {
+            caret = 0
         }
         return (text, caret, hasSel)
     }

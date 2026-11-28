@@ -33,7 +33,7 @@ public final class Settings {
     public var hotAutoToggleMods: Int = 0
     public var hotPasteVk: Int = 0x09            // «V» — вставить без форматирования (как в Caramba)
     public var hotPasteMods: Int = HK.CMD | HK.SHIFT
-    public var lockAutoAfterManualSwitch = true
+    public var lockAutoAfterManualSwitch = false
     public var doubleShiftSwitch = true
 
     // --- жесты «как в Caramba»
@@ -52,7 +52,7 @@ public final class Settings {
     public var exclusions = Settings.defaultMacExclusions
     public var pasteConvertApps = "" // устаревшее ini-поле (сохранено для совместимости чтения/записи)
     public var themeMode = 0 // 0 системная / 1 светлая / 2 тёмная
-    public var defaultsV = 12
+    public var defaultsV = 13
 
     public init() {}
 
@@ -146,6 +146,13 @@ public enum SettingsStore {
             }
             s.pasteConvertApps = ""
             s.defaultsV = 12
+            migrated = true
+        }
+        if s.defaultsV < 13 {
+            // defaultsV 13: синхронизация дефолта со SPEC §6.3/§18 и Windows —
+            // сбрасываем принудительно включённый в v11 lockAutoAfterManualSwitch в false
+            s.lockAutoAfterManualSwitch = false
+            s.defaultsV = 13
             migrated = true
         }
         if migrated { save(s) }

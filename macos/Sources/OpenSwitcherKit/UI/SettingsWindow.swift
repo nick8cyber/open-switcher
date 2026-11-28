@@ -80,7 +80,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             case .alertThirdButtonReturn:
                 return false
             default:
-                break // «Не сохранять» — закрываем без применения
+                // «Не сохранять» — откатываем превью темы обратно к сохранённому режиму
+                UiTheme.shared.applyMode(engine.s.themeMode)
+                ThemeEnv.shared.refresh()
             }
         }
         return true
