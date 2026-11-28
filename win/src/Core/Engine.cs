@@ -78,11 +78,10 @@ namespace OpenSwitcher.Core
 
         // точка отката последней автозамены
         private bool _undoPending;
-        private bool _undoFromAuto;          // true = точка поставлена авто-конвертацией (для авто-отказа по BS/Ctrl+Z)
-        private bool _autoRejectEligible;    // P0-4: выживает ТОЛЬКО на серии чистых BS или мгновенных Ctrl+Z / Ctrl+BS
+        private bool _undoFromAuto;          // true = точка поставлена авто-конвертацией (для мгновенного Ctrl+Z)
+        private bool _autoRejectEligible;    // живёт только до первой правки/ввода после автозамены
         private string _undoText = "";       // что было набрано (до замены)
         private int _undoLen;                // длина заменённого текста (сколько стирать)
-        private int _undoErasedByBs;         // сколько символов заменённого слова юзер уже стёр Backspace'ом
         private string _undoPrefix = "";     // ретро-флип: исходная буква+пробел перед словом ('f␣'), вернуть при откате
         private int _undoPrefixLen;          // ... и длина напечатанного вместо неё («а␣» = 2)
         private string _undoSepText = "";    // разделитель после слова, как его напечатал юзер (в старой раскладке)
@@ -549,8 +548,8 @@ namespace OpenSwitcher.Core
                 // guard отката: считаем ЛЮБЫЕ реальные нажатия — даже в suppress-окне
                 // после автозамены (иначе Break после быстрой печати портит текст).
                 // Исключения: модификаторы (они не «набор»), сам хоткей отката,
-                // хоткей «исправить слово» и Backspace при ожидающемся откате
-                // (иначе Backspace-отмена никогда не срабатывает). Без исключения
+                // хоткей «исправить слово» и мгновенный Ctrl+Z при ожидающемся откате
+                // (иначе системное Undo никогда не распознаётся). Без исключения
                 // хоткея Ctrl+Space его собственное нажатие засчитывалось как
                 // «набор после слова», и точный путь (каретка сразу после слова)
                 // никогда не срабатывал — всегда шло выделение слева.
@@ -559,7 +558,7 @@ namespace OpenSwitcher.Core
                                (Native.GetAsyncKeyState(0x10) & 0x8000) == 0 &&
                                (k.flags & Native.LLKHF_ALTDOWN) == 0;
                 if (msg == Native.WM_KEYDOWN && treatAsReal && !IsModifierVk(k.vkCode) && !IsUndoHotkey(k) &&
-                    !IsFixWordHotkey(k) && !(_undoPending && ((k.vkCode & 0xFF) == 0x08 || isCtrlZ)))
+                    !IsFixWordHotkey(k) && !(_undoPending && isCtrlZ))
                     _keysSinceUndoPoint++;
 
                 // лок живёт только внутри сеанса набора, при котором сработал: пауза
@@ -611,6 +610,13 @@ namespace OpenSwitcher.Core
                     {
                         _suppressUntil = 0;
                         if (!OnKeyDown(k)) return SwallowKey;
+                    }
+                    else if (!IsModifierVk(k.vkCode) && TrySwallowGapKey(svk,
+                             (Native.GetAsyncKeyState(0x10) & 0x8000) != 0,
+                             (Native.GetAsyncKeyState(0x14) & 0x0001) != 0,
+                             HeldCmdMods(k)))
+                    {
+                        return SwallowKey;
                     }
                     else if (!IsModifierVk(k.vkCode) && IsLetterVk(svk))
                     {
@@ -693,7 +699,7 @@ namespace OpenSwitcher.Core
                         _boundaryClean = plainSp;
                         _buf.Clear();
                     }
-                    else if (svk == 0x08) // Backspace: даём OnKeyDown единую обработку отката и стирания хвоста
+                    else if (svk == 0x08) // Backspace: даём OnKeyDown единую обработку редактирования и хвоста
                     {
                         if (_undoPending && _undoFromAuto && _autoRejectEligible)
                         {
@@ -768,13 +774,54 @@ namespace OpenSwitcher.Core
             _gapBuf.Clear();
         }
 
+        /// <summary>Обработать клавишу в окне лага раскладки. true — клавиша проглочена
+        /// в gap-буфер; false — gap не активен, уже закрыт или эта клавиша должна пройти дальше.</summary>
+        private bool TrySwallowGapKey(int vk, bool shift, bool caps, bool heldMods)
+        {
+            if (!_gapActive) return false;
+            UpdateForeground();
+            if (!_gapActive) return false;
+            if (_fgHkl == _gapHkl || unchecked(Environment.TickCount - _gapDeadline) >= 0)
+            {
+                FlushGap();
+                _gapActive = false;
+                return false;
+            }
+            if (IsLetterVk(vk) && !(shift && vk == 0xBD))
+            {
+                // Ctrl/Alt/Win+буква в лаге смены раскладки — команда: в отложенные буквы не пишем
+                if (heldMods)
+                {
+                    FlushGap();
+                    _gapActive = false;
+                    return false;
+                }
+                _gapBuf.Add(new KeyRec(vk, shift, caps));
+                return true;
+            }
+            if (vk == 0x08)
+            {
+                if (_gapBuf.Count == 0)
+                {
+                    _gapActive = false;
+                    return false;
+                }
+                _gapBuf.RemoveAt(_gapBuf.Count - 1);
+                return true;
+            }
+            FlushGap();
+            _gapActive = false;
+            return false;
+        }
+
         /// <summary>Досыл gap-буфера по дедлайну, не дожидаясь следующей клавиши: буквы
         /// в просвете теперь реально глотаются (SwallowKey) — без таймера последняя из них
         /// висела бы невидимой до следующего нажатия.</summary>
         private void ArmGapFlushTimer()
         {
             int gen = ++_gapGen;
-            var t = new System.Windows.Forms.Timer { Interval = 850 };
+            int flushDelay = Math.Max(50, unchecked(_gapDeadline - Environment.TickCount) + 50);
+            var t = new System.Windows.Forms.Timer { Interval = flushDelay };
             t.Tick += delegate
             {
                 t.Stop();
@@ -876,7 +923,7 @@ namespace OpenSwitcher.Core
                     _anyKeySinceShift = true;
                     _tapAlone = false;
                     SwitchToOtherLayout();
-                    _noFlipUntil = Environment.TickCount + 2000;
+                    _noFlipUntil = Environment.TickCount + 450;
                     return true;
                 }
                 _lastShiftDown = now;
@@ -984,48 +1031,8 @@ namespace OpenSwitcher.Core
 
             // ---- компенсация лага смены раскладки: буквы, набранные в просвете
             // до применения смены, перехватываем и доставим уже в целевой раскладке
-            if (_gapActive)
-            {
-                if (_fgHkl == _gapHkl || unchecked(Environment.TickCount - _gapDeadline) >= 0)
-                {
-                    FlushGap();
-                    _gapActive = false;
-                }
-                else
-                {
-                    if (IsLetterVk(vk) && !(shift && vk == 0xBD))
-                    {
-                        // Ctrl/Alt/Win+буква в лаге смены раскладки — команда: в
-                        // отложенные буквы не пишем (та же фантомная 'a'), как есть
-                        if (heldMods)
-                        {
-                            FlushGap();
-                            _gapActive = false;
-                            return true;
-                        }
-                        _gapBuf.Add(new KeyRec(vk, shift, caps));
-                        return false; // глотаем: доставим после применения раскладки
-                    }
-                    if (vk == 0x08)
-                    {
-                        if (_gapBuf.Count == 0)
-                        {
-                            _gapActive = false;
-                        }
-                        else
-                        {
-                            _gapBuf.RemoveAt(_gapBuf.Count - 1);
-                            return false;
-                        }
-                    }
-                    else
-                    {
-                        FlushGap();
-                        _gapActive = false;
-                        // НЕ выходим по return true: даём разделителю/цифре/Enter штатно обработаться ниже!
-                    }
-                }
-            }
+            if (TrySwallowGapKey(vk, shift, caps, heldMods))
+                return false; // глотаем: доставим после применения раскладки
 
             // ---- дальше — только авто-логика; в исключённых приложениях глушим
             if (IsExcludedHere()) { _buf.Clear(); return true; }
@@ -1042,6 +1049,7 @@ namespace OpenSwitcher.Core
                     Defer(delegate { RememberRejected(badZ); RemoveAccepted(badZ); });
                     _noFlipUntil = Environment.TickCount + 5000;
                     _undoPending = false;
+                    FireInfo("Отменено: " + badZ + " · больше не исправлять");
                 }
                 _autoRejectEligible = false;
                 _buf.Clear();
@@ -1130,19 +1138,10 @@ namespace OpenSwitcher.Core
                 return true;
             }
 
-            if (vk == 0x08) // Backspace: забой + распознавание ручного стирания свежей автозамены
+            if (vk == 0x08) // Backspace: обычное редактирование текста (Запрет №7 — не отмена конвертации)
             {
-                if (ctrl || alt || win) // Ctrl+Backspace = удалить слово
+                if (ctrl || alt || win) // Ctrl+Backspace = удалить слово (обычное редактирование, Запрет №7)
                 {
-                    if (_undoPending && _undoFromAuto && _autoRejectEligible && !_undoTailBroken &&
-                        _undoTail.Count == 0 && _keysSinceUndoPoint == 0 &&
-                        unchecked(Environment.TickCount - _undoTick) < 8000)
-                    {
-                        string badW = _undoText;
-                        Log("auto-reject via Ctrl+BS: '" + badW + "'");
-                        Defer(delegate { RememberRejected(badW); RemoveAccepted(badW); });
-                        _noFlipUntil = Environment.TickCount + 5000;
-                    }
                     _autoRejectEligible = false;
                     _buf.Clear();
                     _lastWordSepVk = 0;
@@ -1154,28 +1153,14 @@ namespace OpenSwitcher.Core
                 _buf.Pop();
                 if (_undoPending)
                 {
+                    _autoRejectEligible = false;
                     if (!_undoTailBroken && _undoTail.Count > 0)
                     {
                         _undoTail.RemoveAt(_undoTail.Count - 1);
-                        _autoRejectEligible = false;
                     }
                     else
                     {
                         _undoTailBroken = true;
-                        if (_undoFromAuto && _autoRejectEligible && unchecked(Environment.TickCount - _undoTick) < 8000)
-                        {
-                            _undoErasedByBs++;
-                            int threshold = Math.Max(2, _undoLen - 1);
-                            if (_undoErasedByBs >= threshold)
-                            {
-                                string badBs = _undoText;
-                                Log("auto-reject via BSx" + _undoErasedByBs + ": '" + badBs + "'");
-                                Defer(delegate { RememberRejected(badBs); RemoveAccepted(badBs); });
-                                _noFlipUntil = Environment.TickCount + 5000;
-                                _undoPending = false;
-                                _autoRejectEligible = false;
-                            }
-                        }
                     }
                 }
                 return true;
@@ -1252,7 +1237,7 @@ namespace OpenSwitcher.Core
                     _lastWordAt = Environment.TickCount;
                     _lastWordHwnd = _fgHwnd; _lastWordSepVk = vk;
                     _lastWordSepShift = shift;
-                    if (!converted && _autoLocked && vk == 0x20)
+                    if (!converted && _autoLocked)
                         _autoLockedWordsTyped++;
                 }
                 else
@@ -1408,10 +1393,10 @@ namespace OpenSwitcher.Core
                 _autoLocked = true;
                 _autoLockedWordsTyped = 0;
             }
-            // и 2 с никаких авто-конвертаций: пока ОС применяет новую раскладку,
+            // 450 мс никаких авто-конвертаций: пока ОС применяет новую раскладку,
             // движок видит СТАРУЮ и переворачивает свеженабранное в обратную
             // сторону ('ith'->«шер» сразу после тапа на EN) — бой 23:26:01
-            _noFlipUntil = Environment.TickCount + 2000;
+            _noFlipUntil = Environment.TickCount + 450;
             // компенсация лага: буквы в просвете доставим в целевой раскладке
             _gapActive = true; _gapHkl = target; _gapBuf.Clear();
             _gapDeadline = Environment.TickCount + 800;
@@ -1623,17 +1608,16 @@ namespace OpenSwitcher.Core
             if (best == null) { Log("convert skip: no candidate"); return false; }
 
             // Умный лок после ручного выбора раскладки: первое слово защищено на 100%,
-            // но если на последующих словах юзер забыл переключиться обратно и набрал >= 4 букв
+            // но если на последующих словах юзер забыл переключиться обратно и набрал >= 3 букв
             // однозначного слова другого языка ('cfqn'->'сайт', 'ghbdtn'->'привет') — снимаем лок.
             if (!manual && S.LockAutoAfterManualSwitch && _autoLocked)
             {
                 string lockBestCore = LanguageTables.LettersOnly(best.Text);
                 string lockCurCore = LanguageTables.LettersOnly(cur.Text);
                 bool unambiguousForgot = _autoLockedWordsTyped >= 1 &&
-                                         word.Count >= 4 &&
+                                         word.Count >= 3 &&
                                          WordDict.HasCore(lockBestCore, best.Lang) &&
-                                         !WordDict.Has(lockCurCore, cur.Lang) &&
-                                         !LanguageTables.PossibleWord(lockCurCore, cur.Lang);
+                                         !WordDict.Has(lockCurCore, cur.Lang);
                 if (unambiguousForgot)
                 {
                     _autoLocked = false;
@@ -1708,7 +1692,6 @@ namespace OpenSwitcher.Core
             _lastConvertInfo = "'" + (retroFrom != null ? retroFrom + " " : "") + cur.Text + "' -> '" + retroText + best.Text + "'";
             _lastConvertTick = Environment.TickCount;
             _lastWord = word;
-            _lastWordSepVk = 0;
             Suppress(200);
             TextConverter.SendBackspaces(word.Count + (retroFrom != null ? retroFrom.Length + 1 : 0));
             TextConverter.SendUnicode(retroText + best.Text);
@@ -1727,6 +1710,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_fgHwnd, best.Hkl);
                 ExpectLayout(best.Hkl);
+                VerifySwitch(_fgHwnd, best.Hkl);
+                _gapActive = true; _gapHkl = best.Hkl; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
 
             bool injOk = TextConverter.LastSendInputRequested == 0 || TextConverter.LastSendInputResult > 0;
@@ -1734,7 +1721,6 @@ namespace OpenSwitcher.Core
             _undoPending = resendVk != 0x0D && injOk;
             _undoFromAuto = !manual;
             _autoRejectEligible = !manual && _undoPending;
-            _undoErasedByBs = 0;
             _undoText = cur.Text;
             _undoLen = best.Text.Length + sentSep.Length;
             _undoPrefix = retroFrom != null ? retroFrom + " " : "";
@@ -2277,6 +2263,10 @@ namespace OpenSwitcher.Core
             if (restore.EndsWith(" ")) _spaceAtCaretTick = Environment.TickCount; // 'слово␣' — перед кареткой пробел
             LayoutService.SwitchForegroundTo(_fgHwnd, _undoHkl);
             ExpectLayout(_undoHkl);
+            VerifySwitch(_fgHwnd, _undoHkl);
+            _gapActive = true; _gapHkl = _undoHkl; _gapBuf.Clear();
+            _gapDeadline = Environment.TickCount + 550;
+            ArmGapFlushTimer();
             if (S.LockAutoAfterManualSwitch)
             {
                 _autoLocked = true;
@@ -2284,7 +2274,7 @@ namespace OpenSwitcher.Core
             }
             string learned = _undoText;
             Defer(delegate { RememberRejected(learned); RemoveAccepted(learned); }); // слово больше не автозаменяем
-            FireInfo("Отменено: " + restore);
+            FireInfo("Отменено: " + restore + " · больше не исправлять");
             _undoPending = false;
         }
 
@@ -2313,7 +2303,7 @@ namespace OpenSwitcher.Core
             {
                 Log("fix-last-word: exact path");
                 var word = new List<KeyRec>(_lastWord);
-                if (!TryConvertWord(word, 0, false, true))
+                if (!ForceConvertWord(word, _lastWordSepVk, _lastWordSepShift))
                     FireInfo("Раскладка уже верная");
                 return;
             }
@@ -2370,6 +2360,9 @@ namespace OpenSwitcher.Core
         private bool ForceConvertWord(List<KeyRec> word, int trailSepVk, bool trailSepShift)
         {
             UpdateForeground();
+            bool instantAutoReject = _undoPending && _undoFromAuto && !_undoTailBroken &&
+                                     _keysSinceUndoPoint == 0 && UndoBlockReason() == null;
+            string instantRejectText = _undoText;
             if (IsExcludedHere()) { Log("force-flip skip: excluded app"); return false; }
             List<IntPtr> layouts = LayoutService.GetLayouts();
             if (layouts.Count < 2) { Log("force-flip skip: one layout"); return false; }
@@ -2428,6 +2421,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_fgHwnd, best.Hkl);
                 ExpectLayout(best.Hkl);
+                VerifySwitch(_fgHwnd, best.Hkl);
+                _gapActive = true; _gapHkl = best.Hkl; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
 
             // точка отката: повторный Break вернёт исходное слово + разделитель;
@@ -2435,7 +2432,6 @@ namespace OpenSwitcher.Core
             _undoPending = true;
             _undoFromAuto = false;
             _autoRejectEligible = false;
-            _undoErasedByBs = 0;
             _undoText = cur.Text;
             _undoLen = targetText.Length + trailSent.Length; // всё напечатанное: слово + перепечатанный знак
             _undoPrefix = ""; _undoPrefixLen = 0; // force-flip ретро-букву не трогает
@@ -2448,12 +2444,24 @@ namespace OpenSwitcher.Core
             _keysSinceUndoPoint = 0;
             _undoTail.Clear();
             _undoTailBroken = false;
+            _lastWord = new List<KeyRec>(word);
+            _lastWordAt = _undoTick;
+            _lastWordHwnd = _fgHwnd;
+            _lastWordSepVk = trailSepVk;
+            _lastWordSepShift = trailSepShift;
+
+            if (instantAutoReject)
+            {
+                string rejectedFlip = instantRejectText;
+                Defer(delegate { RememberRejected(rejectedFlip); RemoveAccepted(rejectedFlip); });
+                FireInfo("Отменено: " + rejectedFlip + " · больше не исправлять");
+            }
 
             // самообучение безопасное + P2-5 защита RU->EN в RememberAccepted
             string toCore = LanguageTables.LettersOnly(targetText);
             bool canLearnAccepted = (cur.Lang == 1) ||
                 (!LanguageTables.PossibleWord(cur.Text, 0) && WordDict.HasCore(toCore, 1));
-            if (canLearnAccepted && cur.Text.Length >= 2 && cur.Text == LanguageTables.LettersOnly(cur.Text) &&
+            if (!instantAutoReject && canLearnAccepted && cur.Text.Length >= 2 && cur.Text == LanguageTables.LettersOnly(cur.Text) &&
                 !WordDict.Has(cur.Text, cur.Lang))
             {
                 string learned = cur.Text.ToLowerInvariant();
@@ -2772,6 +2780,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_selFgHwnd, target);
                 ExpectLayout(target);
+                VerifySwitch(_selFgHwnd, target);
+                _gapActive = true; _gapHkl = target; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
             if (S.LockAutoAfterManualSwitch)
             {
