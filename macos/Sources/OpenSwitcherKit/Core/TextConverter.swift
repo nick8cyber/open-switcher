@@ -107,6 +107,29 @@ public enum TextConverter {
         }
     }
 
+    public static func sendTab(shift: Bool = false) {
+        let src = makeSource()
+        let flags: CGEventFlags = shift ? [.maskShift, .maskNonCoalesced] : [.maskNonCoalesced]
+        if let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(KeyCodeMap.tab), keyDown: true),
+           let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(KeyCodeMap.tab), keyDown: false) {
+            d.flags = flags
+            u.flags = flags
+            post(d)
+            post(u)
+        }
+    }
+
+    public static func sendEsc() {
+        let src = makeSource()
+        if let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(KeyCodeMap.esc), keyDown: true),
+           let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(KeyCodeMap.esc), keyDown: false) {
+            d.flags = .maskNonCoalesced
+            u.flags = .maskNonCoalesced
+            post(d)
+            post(u)
+        }
+    }
+
     /// Комбинация: код клавиши + модификаторы (биты HK.*).
     public static func sendCombo(keyCode: Int, mods: Int) {
         let src = makeSource()

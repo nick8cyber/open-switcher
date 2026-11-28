@@ -50,7 +50,6 @@ public final class Engine {
     private var noFlipUntil: TimeInterval = 0
     private var markCount = 0
     private var wdTicks = 0
-    private var suppressUntil: TimeInterval = 0
 
     // тап-клавиши смены раскладки (Shift / CapsLock / др.) и двойной Shift
     private var lastShiftDown: TimeInterval = 0
@@ -84,12 +83,11 @@ public final class Engine {
 
     // точка отката последней замены
     private var undoPending = false
-    private var undoFromAuto = false       // true = точка поставлена АВТО-конвертацией (для авто-отказа по BS/Cmd+Z)
-    private var autoRejectEligible = false // P0-4: выживает ТОЛЬКО на серии чистых BS или мгновенных Cmd+Z / Opt+BS без промежуточного ввода
+    private var undoFromAuto = false       // true = точка поставлена АВТО-конвертацией (для авто-отказа по Cmd+Z / Option-тапу)
+    private var autoRejectEligible = false // Запрет №7: выживает ТОЛЬКО для мгновенного Cmd+Z без промежуточного ввода
     private var undoText = ""
     private var undoConvertedTail = ""     // P0-7: реально напечатанный у каретки хвост (для AX-гейта отката)
     private var undoLen = 0
-    private var undoErasedByBs = 0         // сколько символов заменённого слова юзер уже стёр Backspace'ом
     private var undoPrefix = ""
     private var undoPrefixLen = 0
     private var undoSepText = ""
@@ -146,6 +144,11 @@ public final class Engine {
     private var _inputSeq: UInt64 = 0
     private func bumpInputSeq() { stateLock.lock(); _inputSeq &+= 1; stateLock.unlock() }
     private var currentInputSeq: UInt64 { stateLock.lock(); defer { stateLock.unlock() }; return _inputSeq }
+    /// Атомарная эпоха инжекции: инкрементируется на навигацию (стрелки/Home/End) и клик мыши,
+    /// чтобы отменять отложенную задачу в `injectorQueue` до отправки Backspaces, если курсор уже ушёл.
+    private var _injectionEpoch: UInt64 = 0
+    private func bumpInjectionEpoch() { stateLock.lock(); _injectionEpoch &+= 1; stateLock.unlock() }
+    private var injectionEpoch: UInt64 { stateLock.lock(); defer { stateLock.unlock() }; return _injectionEpoch }
     public var uiSettingsActive: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _uiSettingsActive }
         set { stateLock.lock(); _uiSettingsActive = newValue; stateLock.unlock() }
@@ -586,8 +589,10 @@ public final class Engine {
     private func foregroundChanged(alwaysReset: Bool = false) {
         let prevApp = fgApp
         syncForegroundFromWorkspace()
+        LayoutService.refreshOnMain()
         PasswordGuard.forceRefreshOnMain()
         guard alwaysReset || (fgApp != 0 && prevApp != 0 && prevApp != fgApp) else { return }
+        bumpInjectionEpoch()
         requestSessionReset()
     }
 
@@ -638,8 +643,10 @@ public final class Engine {
             guard let refcon = refcon else { return }
             let me = Unmanaged<Engine>.fromOpaque(refcon).takeUnretainedValue()
             let notif = notification as String
+            LayoutService.refreshOnMain()
             PasswordGuard.forceRefreshOnMain()
             if notif == (kAXFocusedWindowChangedNotification as String) {
+                me.bumpInjectionEpoch()
                 me.requestSessionReset()
             } else if notif == (kAXFocusedUIElementChangedNotification as String) {
                 let h = CFHash(element)
@@ -687,7 +694,7 @@ public final class Engine {
             let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
             let curLang = LanguageTables.langOf(LayoutService.render(cur, probe))
             lockAutoSwitch(lang: curLang)
-            noFlipUntil = max(noFlipUntil, Engine.ms() + 1.5)
+            noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         }
         expectedLayoutID = cur.id
         expectedApp = fgApp
@@ -758,6 +765,28 @@ public final class Engine {
         inFlightInjections += 1
         injectorQueue.async { [weak self] in
             TextConverter.sendEnter(shift: shift)
+            self?.performOnTapThread { [weak self] in
+                guard let self = self else { return }
+                self.inFlightInjections = max(0, self.inFlightInjections - 1)
+            }
+        }
+    }
+
+    private func enqueueForwardedTab(shift: Bool) {
+        inFlightInjections += 1
+        injectorQueue.async { [weak self] in
+            TextConverter.sendTab(shift: shift)
+            self?.performOnTapThread { [weak self] in
+                guard let self = self else { return }
+                self.inFlightInjections = max(0, self.inFlightInjections - 1)
+            }
+        }
+    }
+
+    private func enqueueForwardedEsc() {
+        inFlightInjections += 1
+        injectorQueue.async { [weak self] in
+            TextConverter.sendEsc()
             self?.performOnTapThread { [weak self] in
                 guard let self = self else { return }
                 self.inFlightInjections = max(0, self.inFlightInjections - 1)
@@ -962,7 +991,6 @@ public final class Engine {
     private func fireTapIfArmed(code: Int, now: TimeInterval, flags: CGEventFlags) -> Bool {
         guard tapVk != 0, code == tapVk else { return true }
         tapVk = 0
-        if now < suppressUntil { return true }
         let m = heldModsFromFlags(flags)
         let dt = now - tapDownAt
         let minHold = max(0.015, Double(s.tapMinMs) / 1000.0)
@@ -972,7 +1000,7 @@ public final class Engine {
         let alone = tapAlone && !otherShiftStillHeld && !m.ctrl && !m.alt && !m.cmd
             && dt >= minHold && dt < 0.40
         if !alone, s.devLog {
-            logLine(String(format: "tap not fired: tapAlone=%d ctrl=%d alt=%d cmd=%d dt=%.3f suppress=%d", tapAlone ? 1 : 0, m.ctrl ? 1 : 0, m.alt ? 1 : 0, m.cmd ? 1 : 0, dt, now < suppressUntil ? 1 : 0))
+            logLine(String(format: "tap not fired: tapAlone=%d ctrl=%d alt=%d cmd=%d dt=%.3f", tapAlone ? 1 : 0, m.ctrl ? 1 : 0, m.alt ? 1 : 0, m.cmd ? 1 : 0, dt))
         }
         if alone {
             if PasswordGuard.isSecureFocused {
@@ -990,7 +1018,6 @@ public final class Engine {
     private func fireOptionTapIfArmed(code: Int, now: TimeInterval, flags: CGEventFlags) {
         guard optTapVk != 0, code == optTapVk else { return }
         optTapVk = 0
-        if now < suppressUntil && !(undoPending && keysSinceUndoPoint == 0) { return }
         let m = heldModsFromFlags(flags)
         guard !m.ctrl && !m.alt && !m.cmd && !flags.contains(.maskShift) else { return }
         let dt = now - optTapDownAt
@@ -1097,7 +1124,7 @@ public final class Engine {
         }
 
         // Cmd+Z сразу после автозамены — юзер отменил нашу автозамену стандартным Undo:
-        // заносим слово в rejected и включаем кулдаун 5 с (только если это первое действие после автозамены!)
+        // заносим слово в rejected, включаем кулдаун 5 с и показываем плашку (Запрет №7)
         if m.cmd && !shift && !m.alt && !m.ctrl && code == KeyCodeMap.ansiCode(ofLatin: "z") {
             if undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 {
                 let bad = undoText
@@ -1106,6 +1133,7 @@ public final class Engine {
                 removeAccepted(bad)
                 noFlipUntil = now + 5.0
                 undoPending = false
+                fireInfo("Отменено: \(bad) · больше не исправлять")
             }
             autoRejectEligible = false
             if undoPending { undoTailBroken = true }
@@ -1283,17 +1311,9 @@ public final class Engine {
             return true
         }
 
-        // ---- Backspace
+        // ---- Backspace (Запрет №7: обычный BS и Opt+BS/Cmd+BS — редактирование, не отмена и не запись в learned.txt)
         if code == KeyCodeMap.backspace {
             if cmdMods {
-                // Opt+BS / Cmd+BS сразу после ложной автозамены — тоже явное стирание нашего слова
-                if undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && undoTail.isEmpty && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 {
-                    let bad = undoText
-                    logLine("auto-reject via word-BS: '\(bad)'")
-                    rememberRejected(bad)
-                    removeAccepted(bad)
-                    noFlipUntil = now + 5.0
-                }
                 autoRejectEligible = false
                 buf.clear()
                 lastWordSepKey = 0
@@ -1314,21 +1334,7 @@ public final class Engine {
                     autoRejectEligible = false
                 } else {
                     undoTailBroken = true
-                    // Если юзер сразу после автозамены вручную стирает само заменённое слово
-                    // Backspace'ами — учимся на ошибке (только если серия BS пошла без промежуточных символов!)
-                    if undoFromAuto && autoRejectEligible && (now - undoAt) < 8.0 {
-                        undoErasedByBs += 1
-                        let threshold = max(2, undoLen - 1)
-                        if undoErasedByBs >= threshold {
-                            let bad = undoText
-                            logLine("auto-reject via BS×\(undoErasedByBs): '\(bad)'")
-                            rememberRejected(bad)
-                            removeAccepted(bad)
-                            noFlipUntil = now + 5.0
-                            undoPending = false
-                            autoRejectEligible = false
-                        }
-                    }
+                    autoRejectEligible = false
                 }
             }
             if inFlightInjections > 0 {
@@ -1349,7 +1355,7 @@ public final class Engine {
                 lastWordApp = fgApp
             }
             lastWordSepKey = 0
-            if !modified && code == KeyCodeMap.enter && s.fixOnEnter && now >= suppressUntil && !word.isEmpty {
+            if !modified && code == KeyCodeMap.enter && s.fixOnEnter && !word.isEmpty {
                 converted = tryConvertWord(word, resendKey: KeyCodeMap.enter, resendShift: false, manual: false)
             }
             if !converted && autoLocked && !word.isEmpty {
@@ -1378,6 +1384,14 @@ public final class Engine {
             boundaryClean = false
             autoRejectEligible = false
             if undoPending { undoTailBroken = true }
+            if inFlightInjections > 0 && !cmdMods {
+                if code == KeyCodeMap.tab {
+                    enqueueForwardedTab(shift: shift)
+                } else {
+                    enqueueForwardedEsc()
+                }
+                return false
+            }
             return true
         }
 
@@ -1410,7 +1424,7 @@ public final class Engine {
                 wordTainted = true
             }
 
-            if !cmdMods && s.autoConvertOnWordEnd && now >= suppressUntil && buf.count > 0 {
+            if !cmdMods && s.autoConvertOnWordEnd && buf.count > 0 {
                 let word = buf.snapshot()
                 converted = tryConvertWord(word, resendKey: code, resendShift: shift, manual: false)
             }
@@ -1427,7 +1441,7 @@ public final class Engine {
                 lastWordApp = fgApp
                 lastWordSepKey = code
                 lastWordSepShift = shift
-                if !converted && autoLocked && code == KeyCodeMap.space {
+                if !converted && autoLocked {
                     autoLockedWordsTyped += 1
                 }
             } else {
@@ -1483,6 +1497,9 @@ public final class Engine {
 
         // ---- Навигация, стрелки, F-клавиши
         if KeyCodeMap.isNavigationKey(code) {
+            bumpInjectionEpoch()
+            gapActive = false
+            gapLayout = nil
             buf.clear()
             lastWordSepKey = 0
             wordTainted = false
@@ -1508,6 +1525,9 @@ public final class Engine {
     private func onMouseDown() {
         PasswordGuard.notifyActivity()
         bumpInputSeq()
+        bumpInjectionEpoch()
+        gapActive = false
+        gapLayout = nil
         if buf.count > 0 { lastWord = buf.snapshot() }
         lastWordSepKey = 0
         lastWordApp = 0
@@ -1656,7 +1676,7 @@ public final class Engine {
         verifySwitch(target: target)
         expectLayout(target)
         lockAutoSwitch(lang: lang)
-        noFlipUntil = Engine.ms() + 1.5
+        noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: target)
         fireInfo(lang == 0 ? "РУС" : "ENG")
     }
@@ -1678,7 +1698,7 @@ public final class Engine {
         verifySwitch(target: other)
         expectLayout(other)
         lockAutoSwitch(lang: lang)
-        noFlipUntil = Engine.ms() + 1.5
+        noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: other)
         fireInfo("Раскладка: \(name)")
     }
@@ -1780,8 +1800,7 @@ public final class Engine {
         // Умный лок после ручного переключения раскладки:
         // Первое слово после тапа Shift защищено на 100% (пароли, ники, одиночные вставки).
         // На последующих словах (autoLockedWordsTyped >= 1), если юзер забыл переключиться обратно
-        // и набрал >= 4 букв явного слова другого языка (цель в основном словаре, а набранное
-        // биграммно невозможно в текущем языке: 'cfqn'->'сайт', 'ghbdtn'->'привет') — снимаем лок.
+        // и набрал >= 3 букв явного слова другого языка (цель в основном словаре, набранное не в словаре) — снимаем лок.
         if !manual && s.lockAutoAfterManualSwitch && autoLocked {
             let elapsed = Engine.ms() - autoLockedAt
             if elapsed >= 10.0 {
@@ -1792,11 +1811,17 @@ public final class Engine {
             } else {
                 let bestCore = LanguageTables.lettersOnly(best.text)
                 let curCore = LanguageTables.lettersOnly(cur.text)
+                let curSurfaceOk: Bool
+                if cur.lang == 1 {
+                    curSurfaceOk = Engine.isPlausibleEnSurface(cur.text, curCore)
+                } else {
+                    curSurfaceOk = cur.text == curCore || (cur.text.hasPrefix(curCore) && cur.text.count == curCore.count + 1)
+                }
+                let curInAnyDict = curSurfaceOk && WordDict.has(curCore, cur.lang)
                 let unambiguousForgotSwitch = autoLockedWordsTyped >= 1
-                    && word.count >= 4
+                    && word.count >= 3
                     && WordDict.hasCore(bestCore, best.lang)
-                    && !WordDict.has(curCore, cur.lang)
-                    && !LanguageTables.possibleWord(curCore, cur.lang)
+                    && !curInAnyDict
                 if unambiguousForgotSwitch {
                     autoLocked = false
                     autoLockedLang = -1
@@ -1864,7 +1889,6 @@ public final class Engine {
         logLine("convert OK: '\(cur.text)' -> '\(bestText)'\(retroLog) (resend=\(resendKey) bs=\(bsCount) app=\(fgProc))")
         lastConvertInfo = "'\(retroPrefix)\(cur.text)' -> '\(retroText)\(bestText)'"
         lastWord = word
-        lastWordSepKey = 0
 
         if resendKey == KeyCodeMap.space {
             lastSpaceTextTick = Engine.ms()
@@ -1881,7 +1905,6 @@ public final class Engine {
         undoPending = resendKey != KeyCodeMap.enter && injOk
         undoFromAuto = !manual
         autoRejectEligible = !manual && undoPending
-        undoErasedByBs = 0
         undoText = cur.text
         undoConvertedTail = retroText + bestText + sentSep
         undoLen = bestText.count + sentSep.count
@@ -1898,9 +1921,38 @@ public final class Engine {
         // Асинхронная инжекция на serial-очереди (0 мс блокировки потока тапа!)
         inFlightInjections += 1
         let finalTargetText = bestText
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
+            let cancelBecauseMoved = {
+                self.logLine("convert cancel-inject: навигация/клик во время инжекции (epoch changed)")
+                if resendKey == KeyCodeMap.enter {
+                    TextConverter.sendEnter()
+                } else if !sepText.isEmpty {
+                    TextConverter.sendUnicode(sepText)
+                }
+                self.performOnTapThread { [weak self] in
+                    guard let self = self else { return }
+                    self.undoPending = false
+                    self.autoRejectEligible = false
+                    self.gapActive = false
+                    self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
+                    self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                }
+            }
+            if self.injectionEpoch != capturedEpoch {
+                cancelBecauseMoved()
+                return
+            }
             let verdict = self.checkScreenBeforeAutoInject(expectedTail: expectedTail, targetText: finalTargetText)
+            if self.injectionEpoch != capturedEpoch {
+                // Пользователь успел кликнуть или сдвинуть курсор стрелкой пока шёл 60 мс AX-опрос —
+                // безопасно отменяем инжекцию (не шлём Backspaces и не переключаем раскладку).
+                cancelBecauseMoved()
+                return
+            }
             if verdict == .alreadyTarget {
                 self.logLine("convert skip-inject: экран уже показывает '\(finalTargetText)' — досылаю только разделитель")
                 self.performOnTapThread { [weak self] in
@@ -1919,6 +1971,7 @@ public final class Engine {
                 } else if !sentSep.isEmpty {
                     TextConverter.sendUnicode(sentSep)
                 }
+                self.fireConverted(retroPrefix + cur.text, retroText + finalTargetText)
             }
             if let bl = targetSwitchLayout {
                 self.switchLayoutOnMain(bl, source: "convert")
@@ -1932,7 +1985,6 @@ public final class Engine {
 
         // ВАЖНО: слепая авто-запись в accepted.txt по 15-секундному таймеру УДАЛЕНА —
         // без клавиши Break на Mac она навсегда цементировала любые случайные срабатывания.
-        fireConverted(retroPrefix + cur.text, retroText + bestText)
         return true
     }
 
@@ -2356,11 +2408,28 @@ public final class Engine {
         autoRejectEligible = false
 
         inFlightInjections += 1
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("undo cancel-inject: навигация/клик до начала инжекции")
+                self.performOnTapThread { [weak self] in
+                    guard let self = self else { return }
+                    self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                }
+                return
+            }
             // P0-7: AX-гейт перед откатом — не стирать чужой текст при рассинхроне каретки
             if !expectedScreenTail.isEmpty {
                 let gate = self.verifyTailForManualAction(expectedScreenTail)
+                if self.injectionEpoch != capturedEpoch {
+                    self.logLine("undo cancel-inject: навигация/клик во время AX-проверки")
+                    self.performOnTapThread { [weak self] in
+                        guard let self = self else { return }
+                        self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                    }
+                    return
+                }
                 if gate.available && !gate.matches {
                     self.logLine("undo REFUSED: у каретки '\(gate.actual)' вместо '\(expectedScreenTail)'")
                     self.fireInfo("У курсора другой текст — отмена пропущена")
@@ -2385,8 +2454,10 @@ public final class Engine {
             self.fireInfo(wasAuto ? "Отменено: \(restore) · больше не исправлять" : "Возвращено: \(restore)")
             self.performOnTapThread { [weak self] in
                 guard let self = self else { return }
-                self.noFlipUntil = Engine.ms() + 5.0
-                if restore.hasSuffix(" ") { self.lastSpaceTextTick = Engine.ms() }
+                let now = Engine.ms()
+                self.noFlipUntil = now + 5.0
+                self.lastWordAt = now
+                if restore.hasSuffix(" ") { self.lastSpaceTextTick = now }
                 if let targetL = ul {
                     let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
                     let lang = LanguageTables.langOf(LayoutService.render(targetL, probe))
@@ -2525,7 +2596,6 @@ public final class Engine {
         undoPending = true
         undoFromAuto = false
         autoRejectEligible = false
-        undoErasedByBs = 0
         undoText = fromText
         undoConvertedTail = toText + trailSent
         undoLen = toText.count + trailSent.count
@@ -2547,16 +2617,18 @@ public final class Engine {
         lastWordSepShift = trailSepShift
 
         inFlightInjections += 1
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
-            let gate = self.verifyTailForManualAction(expectedTail)
-            if gate.available && !gate.matches {
-                self.logLine("force-flip REFUSED: у каретки '\(gate.actual)' вместо '\(expectedTail)'")
-                self.fireInfo("У курсора другое слово — выдели его и нажми Option")
+            let rollbackTapState = {
                 self.performOnTapThread { [weak self] in
                     guard let self = self else { return }
                     self.undoPending = false
                     self.undoTailBroken = true
+                    self.gapActive = false
+                    self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
                     self.lastWord = prevLastWord
                     self.lastWordAt = prevLastWordAt
                     self.lastWordApp = prevLastWordApp
@@ -2564,6 +2636,22 @@ public final class Engine {
                     self.lastWordSepShift = prevLastWordSepShift
                     self.inFlightInjections = max(0, self.inFlightInjections - 1)
                 }
+            }
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("force-flip cancel-inject: навигация/клик до начала инжекции")
+                rollbackTapState()
+                return
+            }
+            let gate = self.verifyTailForManualAction(expectedTail)
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("force-flip cancel-inject: навигация/клик во время AX-проверки")
+                rollbackTapState()
+                return
+            }
+            if gate.available && !gate.matches {
+                self.logLine("force-flip REFUSED: у каретки '\(gate.actual)' вместо '\(expectedTail)'")
+                self.fireInfo("У курсора другое слово — выдели его и нажми Option")
+                rollbackTapState()
                 return
             }
 
@@ -2643,8 +2731,9 @@ public final class Engine {
                     _ = self.forceConvertWord(self.lastWord, trailSepKey: 0, skipRejected: true, skipLearn: true)
                     return
                 }
-                self.logLine("caramba-flip: refuse (no fresh word or selection)")
-                self.fireInfo("Нет свежего слова у курсора — выдели текст и нажми Option")
+                self.logLine("caramba-flip: select-left fallback")
+                TextConverter.sendCombo(keyCode: 0x7B /* Left */, mods: HK.ALT | HK.SHIFT)
+                self.beginFixSelection(fromFixWord: true)
             }
         }
     }
@@ -2726,9 +2815,11 @@ public final class Engine {
     private func restartSelTimerOnMain() {
         dispatchPrecondition(condition: .onQueue(.main))
         selTimer?.invalidate()
-        selTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.selPollTickOnMain()
         }
+        RunLoop.main.add(t, forMode: .common)
+        selTimer = t
     }
 
     private func deselectIfOursOnMain() {
@@ -2822,6 +2913,20 @@ public final class Engine {
         TextConverter.sendCombo(keyCode: KeyCodeMap.ansiCode(ofLatin: "v"), mods: HK.CMD)
         logLine("sel: pasted converted (\(text.count) chars, lang=\(lang))")
         lastConvertInfo = "sel '\(text)' -> '\(converted)'"
+
+        // Самообучение на одиночном выделенном слове (паритет с Engine.cs: защита canLearnAccepted для RU->EN)
+        let trimmedSel = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let convCore = LanguageTables.lettersOnly(converted.trimmingCharacters(in: .whitespacesAndNewlines))
+        let canLearnAccepted = (lang == 1) ||
+            (!LanguageTables.possibleWord(trimmedSel, 0) && WordDict.hasCore(convCore, 1))
+        if converted != text && canLearnAccepted &&
+            trimmedSel.count >= max(3, s.minWordLen) && trimmedSel.count <= 24 &&
+            trimmedSel == LanguageTables.lettersOnly(trimmedSel) &&
+            !WordDict.has(trimmedSel, lang) {
+            let learnedSel = trimmedSel.lowercased()
+            if isRejected(learnedSel) { removeRejected(learnedSel) }
+            rememberAccepted(learnedSel)
+        }
 
         let targetLang = lang == 1 ? 0 : 1
         if let target = LayoutService.findLayoutByLang(targetLang) {
