@@ -646,6 +646,7 @@ public final class Engine {
             LayoutService.refreshOnMain()
             PasswordGuard.forceRefreshOnMain()
             if notif == (kAXFocusedWindowChangedNotification as String) {
+                me.bumpInjectionEpoch()
                 me.requestSessionReset()
             } else if notif == (kAXFocusedUIElementChangedNotification as String) {
                 let h = CFHash(element)
@@ -1497,6 +1498,8 @@ public final class Engine {
         // ---- Навигация, стрелки, F-клавиши
         if KeyCodeMap.isNavigationKey(code) {
             bumpInjectionEpoch()
+            gapActive = false
+            gapLayout = nil
             buf.clear()
             lastWordSepKey = 0
             wordTainted = false
@@ -1523,6 +1526,8 @@ public final class Engine {
         PasswordGuard.notifyActivity()
         bumpInputSeq()
         bumpInjectionEpoch()
+        gapActive = false
+        gapLayout = nil
         if buf.count > 0 { lastWord = buf.snapshot() }
         lastWordSepKey = 0
         lastWordApp = 0
@@ -1921,12 +1926,19 @@ public final class Engine {
             guard let self = self else { return }
             let cancelBecauseMoved = {
                 self.logLine("convert cancel-inject: навигация/клик во время инжекции (epoch changed)")
+                if resendKey == KeyCodeMap.enter {
+                    TextConverter.sendEnter()
+                } else if !sepText.isEmpty {
+                    TextConverter.sendUnicode(sepText)
+                }
                 self.performOnTapThread { [weak self] in
                     guard let self = self else { return }
                     self.undoPending = false
                     self.autoRejectEligible = false
                     self.gapActive = false
                     self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
                     self.inFlightInjections = max(0, self.inFlightInjections - 1)
                 }
             }
@@ -1959,6 +1971,7 @@ public final class Engine {
                 } else if !sentSep.isEmpty {
                     TextConverter.sendUnicode(sentSep)
                 }
+                self.fireConverted(retroPrefix + cur.text, retroText + finalTargetText)
             }
             if let bl = targetSwitchLayout {
                 self.switchLayoutOnMain(bl, source: "convert")
@@ -1972,7 +1985,6 @@ public final class Engine {
 
         // ВАЖНО: слепая авто-запись в accepted.txt по 15-секундному таймеру УДАЛЕНА —
         // без клавиши Break на Mac она навсегда цементировала любые случайные срабатывания.
-        fireConverted(retroPrefix + cur.text, retroText + bestText)
         return true
     }
 
@@ -2615,6 +2627,8 @@ public final class Engine {
                     self.undoTailBroken = true
                     self.gapActive = false
                     self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
                     self.lastWord = prevLastWord
                     self.lastWordAt = prevLastWordAt
                     self.lastWordApp = prevLastWordApp
