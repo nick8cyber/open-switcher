@@ -762,7 +762,7 @@ namespace OpenSwitcher.Core
             // конвертация/откат стирали на столько символов меньше
             foreach (KeyRec rec in _gapBuf)
             {
-                if (_buf.Count == 0) { _wordStartClean = _boundaryClean; _bufStartHkl = _fgHkl; }
+                if (_buf.Count == 0) { _wordStartClean = _boundaryClean; _bufStartHkl = _gapHkl; }
                 _buf.Push(rec);
                 if (_undoPending && !_undoTailBroken)
                 {
@@ -827,6 +827,8 @@ namespace OpenSwitcher.Core
                 t.Stop();
                 t.Dispose();
                 if (gen != _gapGen || !_gapActive) return; // новый тап / окно сменилось / уже досланы
+                UpdateForeground();
+                if (!_gapActive) return;
                 FlushGap();
                 _gapActive = false;
             };
@@ -1614,10 +1616,14 @@ namespace OpenSwitcher.Core
             {
                 string lockBestCore = LanguageTables.LettersOnly(best.Text);
                 string lockCurCore = LanguageTables.LettersOnly(cur.Text);
+                bool lockCurSurfaceOk = cur.Lang == 1
+                    ? IsPlausibleEnSurface(cur.Text, lockCurCore)
+                    : (cur.Text == lockCurCore || (cur.Text.StartsWith(lockCurCore, StringComparison.Ordinal) && cur.Text.Length == lockCurCore.Length + 1));
+                bool lockCurInAnyDict = lockCurSurfaceOk && WordDict.Has(lockCurCore, cur.Lang);
                 bool unambiguousForgot = _autoLockedWordsTyped >= 1 &&
                                          word.Count >= 3 &&
                                          WordDict.HasCore(lockBestCore, best.Lang) &&
-                                         !WordDict.Has(lockCurCore, cur.Lang);
+                                         !lockCurInAnyDict;
                 if (unambiguousForgot)
                 {
                     _autoLocked = false;
@@ -2453,6 +2459,7 @@ namespace OpenSwitcher.Core
             if (instantAutoReject)
             {
                 string rejectedFlip = instantRejectText;
+                _noFlipUntil = Environment.TickCount + 5000;
                 Defer(delegate { RememberRejected(rejectedFlip); RemoveAccepted(rejectedFlip); });
                 FireInfo("Отменено: " + rejectedFlip + " · больше не исправлять");
             }
