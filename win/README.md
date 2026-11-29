@@ -61,7 +61,7 @@ build.cmd
 
 ```cmd
 OpenSwitcher.exe --settings          % открыть настройки при старте
-OpenSwitcher.exe --simtest ghbdtn    % прогон строки через реальные раскладки
+OpenSwitcher.exe --simtest ghbdtn    % прогон строки через реальные раскладки и Engine.EvaluateWord (кириллица тоже)
 OpenSwitcher.exe --selftest file.txt % автотесты детектора
 ```
 

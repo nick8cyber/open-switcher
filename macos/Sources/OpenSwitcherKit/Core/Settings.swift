@@ -152,6 +152,10 @@ public enum SettingsStore {
             // defaultsV 13: синхронизация дефолта со SPEC §6.3/§18 и Windows —
             // сбрасываем принудительно включённый в v11 lockAutoAfterManualSwitch в false
             s.lockAutoAfterManualSwitch = false
+            // и однократно чистим accepted.txt от мусора старых версий (слепой 15-с таймер 1.2.x):
+            // остаются только чистые буквенные несловарные слова, которые штатный детектор
+            // сам НЕ конвертирует ('pf,sk', 'crkjybheq', 'rfr', 'main.py', 'here' — удаляются)
+            Engine.sanitizeAcceptedFile()
             s.defaultsV = 13
             migrated = true
         }

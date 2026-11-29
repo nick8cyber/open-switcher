@@ -55,7 +55,7 @@ namespace OpenSwitcher.Core
         public const string DefaultExclusions = "wt.exe,windowsterminal.exe,powershell.exe,pwsh.exe,cmd.exe,mintty.exe,alacritty.exe,wezterm-gui.exe,bitwarden.exe,1password.exe,keepass.exe,keepassxc.exe,cs2.exe,csgo.exe,dota2.exe,valorant-win64-shipping.exe,valorant.exe,fortniteclient-win64-shipping.exe,tslgame.exe,r5apex.exe,gta5.exe,gta5_enhanced.exe,rdr2.exe,rust.exe,escapefromtarkov.exe,overwatch.exe,call of duty.exe,modernwarfare.exe,league of legends.exe,rocketleague.exe,hl2.exe,hl.exe,wow.exe,aces.exe,wot.exe,worldoftanks.exe,genshinimpact.exe,yuanshen.exe,starrail.exe,bf2042.exe,bf6.exe,marvelrivals.exe,thefinals.exe,deadlock.exe";
         public string Exclusions = DefaultExclusions; // терминалы, менеджеры паролей и игры
         public int ThemeMode = 0; // 0 системная / 1 светлая / 2 тёмная
-        public int DefaultsV = 9; // версия дефолтов (9 = SendInput дефолт; 8 = очистка PasteConvertApps)
+        public int DefaultsV = 10; // версия дефолтов (10 = санитизация accepted.txt; 9 = SendInput дефолт; 8 = очистка PasteConvertApps)
     }
 
     public static class SettingsStore
@@ -83,7 +83,7 @@ namespace OpenSwitcher.Core
                 }
             }
             catch (Exception) { }
-            // чистая установка: дефолты конструктора уже актуальны (DefaultsV = 9),
+            // чистая установка: дефолты конструктора уже актуальны (DefaultsV = 10),
             // сохраняем их один раз и НЕ прогоняем через старые миграции
             if (!fileExists)
             {
@@ -174,6 +174,15 @@ namespace OpenSwitcher.Core
             {
                 s.InputMode = 0;
                 s.DefaultsV = 9;
+                Save(s);
+            }
+            // v10 (1.3.1): однократная санитизация accepted.txt от мусора старых версий
+            // (слепой 15-с таймер): остаются только чистые буквенные несловарные слова,
+            // которые штатный детектор сам НЕ конвертирует ('pf,sk', 'rfr', 'main.py', 'here' — удаляются)
+            if (s.DefaultsV < 10)
+            {
+                Engine.SanitizeAcceptedFile();
+                s.DefaultsV = 10;
                 Save(s);
             }
             return s;

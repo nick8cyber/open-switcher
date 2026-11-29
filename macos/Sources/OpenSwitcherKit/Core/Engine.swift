@@ -1834,7 +1834,8 @@ public final class Engine {
             }
         }
 
-        if !manual && !acceptedWord && Engine.ms() < noFlipUntil {
+        // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
+        if !manual && Engine.ms() < noFlipUntil {
             logLine("convert skip: cool-down")
             return false
         }
@@ -2216,7 +2217,8 @@ public final class Engine {
             d.notes.append("convert: ru all-caps word ('\(curText)' -> '\(bestText)')")
         }
 
-        if gated && curLang == 1 && isDomainOrFileName(curText, bestCore: bestCore) {
+        // v1.3.1: домены/файлы защищены и для выученных слов (accepted.txt не обходит эти ворота)
+        if !manual && curLang == 1 && isDomainOrFileName(curText, bestCore: bestCore) {
             d.reason = "domain/filename ('\(curText)')"
             return d
         }
@@ -2327,6 +2329,80 @@ public final class Engine {
             }
         }
         return true
+    }
+
+    // ------------------------------------------------------------------ v1.3.1: санитизация accepted.txt
+
+    /// Клавиши слова, набранного в ru/en раскладке по статическим картам ЙЦУКЕН/QWERTY
+    /// (Shift — у заглавных букв и Shift-знаков `:<>"{}~`). Пустой массив — символ вне карт.
+    public static func keysOfText(_ text: String, fromRu: Bool) -> [KeyRec] {
+        let upper = fromRu ? CharMaps.ruUpper : CharMaps.enUpper
+        var keys: [KeyRec] = []
+        for ch in text {
+            let code = CharMaps.keyCode(ofChar: ch, fromRu: fromRu)
+            if code < 0 { return [] }
+            keys.append(KeyRec(code, upper.contains(ch), false))
+        }
+        return keys
+    }
+
+    /// Оставить ли запись `accepted.txt` (миграция defaultsV 13). Запись живёт, ТОЛЬКО если она:
+    /// 2…24 чистых буквы одного языка; не словарное слово своего языка; цель проходит `targetShapeOk`;
+    /// для RU-набора — `canLearnAccepted` (не `possibleWord` RU и цель из ядра EN); и штатный
+    /// `evaluateWord` её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).
+    public static func shouldKeepAcceptedEntry(_ raw: String) -> Bool {
+        let w = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard w.count >= 2 && w.count <= 24, w == LanguageTables.lettersOnly(w) else { return false }
+        let curLang = LanguageTables.langOf(w)
+        guard curLang >= 0, !WordDict.has(w, curLang) else { return false }
+        let bestLang = curLang == 1 ? 0 : 1
+        let bestText = CharMaps.mapText(w, toRu: curLang == 1)
+        guard targetShapeOk(bestText) else { return false }
+        let bestCore = LanguageTables.lettersOnly(bestText)
+        guard LanguageTables.langOf(bestCore) == bestLang else { return false }
+        if curLang == 0 && (LanguageTables.possibleWord(w, 0) || !WordDict.hasCore(bestCore, 1)) { return false }
+        let keys = keysOfText(w, fromRu: curLang == 0)
+        guard keys.count == w.count else { return false }
+        let d = evaluateWord(keys, curText: w, curLang: curLang, curScore: LanguageTables.score(w, curLang),
+                             bestText: bestText, bestLang: bestLang, bestScore: LanguageTables.score(bestCore, bestLang),
+                             resendKey: KeyCodeMap.space, resendShift: false, wordStartClean: true,
+                             manual: false, acceptedWord: false, minWordLen: 3, sensitivity: 1.0)
+        return !d.convert
+    }
+
+    /// Чистая фильтрация строк `accepted.txt` (без диска): trim + lowercase, `shouldKeepAcceptedEntry`,
+    /// дедупликация с сохранением порядка.
+    public static func sanitizeAcceptedLines(_ lines: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for line in lines {
+            let w = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if w.isEmpty || seen.contains(w) { continue }
+            seen.insert(w)
+            if shouldKeepAcceptedEntry(w) { out.append(w) }
+        }
+        return out
+    }
+
+    /// Однократная санитизация файла `accepted.txt` (миграция defaultsV 13). Файл переписывается
+    /// атомарно и ТОЛЬКО при изменении; ошибки I/O гасятся. Возвращает число удалённых записей
+    /// (nil — файла нет или чтение/запись не удались).
+    @discardableResult
+    public static func sanitizeAcceptedFile(atPath path: String? = nil) -> Int? {
+        let p = path ?? (SettingsStore.dir + "/accepted.txt")
+        guard FileManager.default.fileExists(atPath: p),
+              let text = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
+        let lines = text.components(separatedBy: .newlines)
+        let original = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        let kept = sanitizeAcceptedLines(lines)
+        if kept == original { return 0 }
+        let content = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+        do {
+            try content.write(toFile: p, atomically: true, encoding: .utf8)
+        } catch {
+            return nil
+        }
+        return original.count - kept.count
     }
 
     static func sepInLayout(_ code: Int, _ shift: Bool, _ layout: LayoutService.LayoutData?, _ typed: String) -> String {

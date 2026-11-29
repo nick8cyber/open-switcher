@@ -8,63 +8,163 @@ public enum SelfTest {
         public let typedIsRu: Bool
         public let expectConvert: Bool
         public let note: String
-        public let live: Bool
+        /// Ожидаемый точный текст цели (`decision.bestText`) при `expectConvert == true`; nil — не сверяем.
+        public let expectText: String?
+        /// Разделитель, закрывший слово (по умолчанию пробел).
+        public let resendKey: Int
+        public let resendShift: Bool
+        /// Слово в accepted.txt (выученная пара).
+        public let acceptedWord: Bool
+
+        public init(_ typed: String, ru typedIsRu: Bool, _ expectConvert: Bool, _ note: String,
+                    expect expectText: String? = nil, sep resendKey: Int = KeyCodeMap.space,
+                    sepShift resendShift: Bool = false, accepted acceptedWord: Bool = false) {
+            self.typed = typed; self.typedIsRu = typedIsRu; self.expectConvert = expectConvert; self.note = note
+            self.expectText = expectText; self.resendKey = resendKey; self.resendShift = resendShift
+            self.acceptedWord = acceptedWord
+        }
+    }
+
+    /// Прогон набранного через НАСТОЯЩЕЕ ядро решения `Engine.evaluateWord` (как в `tryConvertWord`)
+    /// на статических картах ЙЦУКЕН/QWERTY. nil — символ вне карт.
+    static func evaluate(_ typed: String, typedIsRu: Bool, resendKey: Int = KeyCodeMap.space,
+                         resendShift: Bool = false, acceptedWord: Bool = false,
+                         sensitivity: Double = 1.0) -> (bestText: String, decision: Engine.WordDecision)? {
+        let keys = buildKeys(typed, isRu: typedIsRu)
+        if keys.isEmpty { return nil }
+        let curLang = typedIsRu ? 0 : 1
+        let bestLang = typedIsRu ? 1 : 0
+        let bestText = CharMaps.mapText(typed, toRu: !typedIsRu)
+        let curLetters = LanguageTables.lettersOnly(typed)
+        let bestLetters = LanguageTables.lettersOnly(bestText)
+        // паритет LayoutService.renderAll + tryConvertWord: язык кандидата — по его буквам
+        if curLetters.isEmpty || LanguageTables.langOf(curLetters) != curLang {
+            return (bestText, Engine.WordDecision(convert: false, reason: "cur unknown", bestText: bestText, fuzzy: nil, notes: []))
+        }
+        if bestLetters.isEmpty || LanguageTables.langOf(bestLetters) != bestLang {
+            return (bestText, Engine.WordDecision(convert: false, reason: "no candidate", bestText: bestText, fuzzy: nil, notes: []))
+        }
+        let d = Engine.evaluateWord(keys, curText: typed, curLang: curLang,
+                                    curScore: LanguageTables.score(curLetters, curLang),
+                                    bestText: bestText, bestLang: bestLang,
+                                    bestScore: LanguageTables.score(bestLetters, bestLang),
+                                    resendKey: resendKey, resendShift: resendShift, wordStartClean: true,
+                                    manual: false, acceptedWord: acceptedWord, minWordLen: 3,
+                                    sensitivity: sensitivity)
+        return (bestText, d)
     }
 
     public static func run(_ outPath: String) -> Int {
         let cases = [
-            Case(typed: "ghbdtn", typedIsRu: false, expectConvert: true,  note: "привет", live: false),
-            Case(typed: "руддщ",  typedIsRu: true,  expectConvert: true,  note: "hello", live: false),
-            Case(typed: "hello",  typedIsRu: false, expectConvert: false, note: "уже английское", live: false),
-            Case(typed: "привет", typedIsRu: true,  expectConvert: false, note: "уже русское", live: false),
-            Case(typed: "ntcn",   typedIsRu: false, expectConvert: true,  note: "текст", live: false),
-            Case(typed: "црщ",    typedIsRu: true,  expectConvert: true,  note: "who", live: false),
-            Case(typed: "world",  typedIsRu: false, expectConvert: false, note: "уже английское", live: false),
-            Case(typed: "знает",  typedIsRu: true,  expectConvert: false, note: "уже русское", live: false),
-            Case(typed: "qwerty", typedIsRu: false, expectConvert: true,  note: "йцукен (клавиатурный ряд)", live: false),
-            Case(typed: "qwe",    typedIsRu: false, expectConvert: false, note: "двусмысленно, коротко", live: false),
-            Case(typed: "bd",     typedIsRu: false, expectConvert: false, note: "слишком коротко", live: false),
-            Case(typed: "quit",   typedIsRu: false, expectConvert: false, note: "настоящее английское слово", live: false),
-            Case(typed: "дадут",  typedIsRu: true,  expectConvert: false, note: "русское слово не превращать в lflen", live: false),
-            Case(typed: "муд",    typedIsRu: true,  expectConvert: false, note: "живое: 'vel' не словарное — не трогаем", live: true),
-            Case(typed: "ghbdtn", typedIsRu: false, expectConvert: true,  note: "живое: привет в словаре — перевернём", live: true),
-            Case(typed: "что",    typedIsRu: true,  expectConvert: false, note: "частое русское: цель 'xnj' не словарная, не трогаем", live: false),
-            Case(typed: "xnj",    typedIsRu: false, expectConvert: true,  note: "цель 'что' словарная, набранное нет — словарь сильнее скоринга", live: false),
+            // базовый набор (исторический), теперь — через реальный Engine.evaluateWord
+            Case("ghbdtn", ru: false, true,  "привет", expect: "привет"),
+            Case("руддщ",  ru: true,  true,  "hello", expect: "hello"),
+            Case("hello",  ru: false, false, "уже английское"),
+            Case("привет", ru: true,  false, "уже русское"),
+            Case("ntcn",   ru: false, true,  "тест", expect: "тест"),
+            Case("црщ",    ru: true,  true,  "who", expect: "who"),
+            Case("world",  ru: false, false, "уже английское"),
+            Case("знает",  ru: true,  false, "уже русское"),
+            Case("qwerty", ru: false, false, "EN-ядро 'qwerty' защищено (формула-дубль до 1.3.1 ждала convert)"),
+            Case("qwe",    ru: false, false, "двусмысленно, коротко"),
+            Case("bd",     ru: false, false, "слишком коротко (не в белом списке 2-букв)"),
+            Case("quit",   ru: false, false, "настоящее английское слово"),
+            Case("дадут",  ru: true,  false, "русское слово не превращать в lflen"),
+            Case("муд",    ru: true,  false, "'vel' не словарное — не трогаем"),
+            Case("что",    ru: true,  false, "частое русское: цель 'xnj' не словарная, не трогаем"),
+            Case("xnj",    ru: false, true,  "цель 'что' словарная, набранное нет — словарь сильнее скоринга", expect: "что"),
+            // v1.3.1 §2.5.1 — регрессия на все 11 классов багов аудита
+            // 1) RU -> EN частые (Запрет №3: никакого possibleWord набранного)
+            Case("руддщ",  ru: true,  true,  "RU->EN частое", expect: "hello"),
+            Case("еру",    ru: true,  true,  "RU->EN частое", expect: "the"),
+            Case("црфе",   ru: true,  true,  "RU->EN частое", expect: "what"),
+            Case("сфе",    ru: true,  true,  "RU->EN частое ('сфе' в v3Removed)", expect: "cat"),
+            // 2) Huge dict-over-score и IT-лексика
+            Case("сфддифсл", ru: true, true, "Huge/IT", expect: "callback"),
+            Case("вщслук",   ru: true, true, "Huge/IT", expect: "docker"),
+            Case("срфепзе",  ru: true, true, "Huge/IT", expect: "chatgpt"),
+            Case("gthreccbz", ru: false, true, "Huge RU", expect: "перкуссия"),
+            Case("fzf",      ru: false, false, "IT-слово в EN — не трогаем"),
+            // 3) слова с «ю» ('.') — не домены
+            Case("c.lf",   ru: false, true,  "ю: не домен", expect: "сюда"),
+            Case("k.lb",   ru: false, true,  "ю: не домен", expect: "люди"),
+            Case("ltkf.n", ru: false, true,  "ю: не домен", expect: "делают"),
+            Case("gk.c",   ru: false, true,  "ю: '.c' при цели из ядра RU — слово", expect: "плюс"),
+            // 4) домены и файлы
+            Case("main.py",   ru: false, false, "файл"),
+            Case("vk.ru",     ru: false, false, "домен"),
+            Case("index.tsx", ru: false, false, "файл"),
+            Case("main.c",    ru: false, false, "Си-файл ('ьфшт' не в ядре RU)"),
+            // 5) знаки-двойники внутри слова и EN-апострофы
+            Case("to`",     ru: false, true,  "знак-двойник ё", expect: "ещё"),
+            Case(",elm",    ru: false, true,  "ведущий знак-двойник б", expect: "будь"),
+            Case(",elen",   ru: false, true,  "ведущий знак-двойник б", expect: "будут"),
+            Case(",tub",    ru: false, true,  "ведущий знак-двойник б", expect: "беги"),
+            Case(";len",    ru: false, true,  "ведущий знак-двойник ж", expect: "ждут"),
+            Case("cerf",    ru: false, true,  "Huge EN против ядра RU", expect: "сука"),
+            Case("don't",   ru: false, false, "EN-сокращение"),
+            Case("it's",    ru: false, false, "EN-сокращение"),
+            Case("gj'njve", ru: false, true,  "э внутри слова", expect: "поэтому"),
+            Case("here.",   ru: false, false, "EN-ядро + точка в хвосте"),
+            Case("her,",    ru: false, false, "EN-ядро + запятая в хвосте"),
+            // 6) хвосты, многоточие и 2-буквенные
+            Case("crkjybhjdfk,", ru: false, true, "несловарная форма + запятая", expect: "склонировал,"),
+            Case("ghbdtn...",    ru: false, true, "многоточие", expect: "привет..."),
+            Case("lf",  ru: false, true, "2-букв + голый '/' (= русская '.')", expect: "да", sep: KeyCodeMap.slash),
+            Case("jr",  ru: false, true, "2-букв 'ок' (паритет Mac/Win)", expect: "ок"),
+            // 7) accepted.txt не обходит isDomainOrFileName и targetShapeOk
+            Case("main.py", ru: false, false, "accepted: домен/файл всё равно защищён", accepted: true),
+            Case("уебу",    ru: true,  false, "accepted: мусорная цель 'et,e' (targetShapeOk)", accepted: true),
         ]
 
         var sb = ""
         var fails = 0
         for c in cases {
-            let keys = buildKeys(c.typed, isRu: c.typedIsRu)
-            if keys.count < 3 {
-                sb += "PASS: '\(c.typed)' (\(c.typedIsRu ? "ru" : "en")) — короче MinLen, не трогаем: \(c.note)\n"
+            guard let r = evaluate(c.typed, typedIsRu: c.typedIsRu, resendKey: c.resendKey,
+                                   resendShift: c.resendShift, acceptedWord: c.acceptedWord) else {
+                fails += 1
+                sb += "FAIL: '\(c.typed)' — символ вне статических карт !!\n"
                 continue
             }
-            let curText = c.typed
-            let altText = mapAll(c.typed, fromRu: c.typedIsRu)
-            let curLang = c.typedIsRu ? 0 : 1
-            let altLang = c.typedIsRu ? 1 : 0
-            let curScore = LanguageTables.score(LanguageTables.lettersOnly(curText), curLang)
-            let altScore = LanguageTables.score(LanguageTables.lettersOnly(altText), altLang)
-            var convert: Bool
-            if c.live && !WordDict.hasCore(altText, altLang) {
-                convert = false
-            } else {
-                convert = LanguageTables.shouldConvert(curText: curText, curLang: curLang, curScore: curScore,
-                                                       bestText: altText, bestLang: altLang, bestScore: altScore,
-                                                       sensitivity: 1.0)
-                let targetInDict = WordDict.hasCore(altText, altLang)
-                let curInDict = WordDict.has(curText, curLang)
-                if convert && curInDict && !targetInDict { convert = false }
-                if !convert && targetInDict && !curInDict { convert = true }
-            }
-            let pass = convert == c.expectConvert
+            let d = r.decision
+            var pass = d.convert == c.expectConvert
+            if pass && c.expectConvert, let want = c.expectText, d.bestText != want { pass = false }
             if !pass { fails += 1 }
-            sb += String(format: "%@: '%@' (%@) -> '%@' [%@] %@  cur=%.2f alt=%.2f  (%@)\n",
-                         pass ? "PASS" : "FAIL", c.typed, c.typedIsRu ? "ru" : "en", altText,
-                         convert ? "CONVERT" : "keep", pass ? "" : "!!",
-                         curScore, altScore, c.note)
+            let shown = d.convert ? d.bestText : r.bestText
+            sb += "\(pass ? "PASS" : "FAIL"): '\(c.typed)' (\(c.typedIsRu ? "ru" : "en")\(c.acceptedWord ? ", accepted" : "")) -> '\(shown)' "
+                + "[\(d.convert ? "CONVERT" : "keep: " + d.reason)] \(pass ? "" : "!! want \(c.expectConvert ? "'" + (c.expectText ?? "?") + "'" : "keep") ")"
+                + "(\(c.note))\n"
         }
+
+        // --- v1.3.1: санитизация accepted.txt (чистая функция, без диска) ---
+        let dirty = ["pf,sk", "crkjybheq", "rfr", "ytn", "main.py", "here", "руку", "qwx", "  QWX  ", ""]
+        let cleaned = Engine.sanitizeAcceptedLines(dirty)
+        let accChecks: [(String, Bool)] = [
+            ("accepted: мусор удалён, 'qwx' сохранён и дедуплицирован", cleaned == ["qwx"]),
+            ("accepted: 'pf,sk' — знак внутри", !Engine.shouldKeepAcceptedEntry("pf,sk")),
+            ("accepted: 'crkjybheq' — детектор и так конвертирует", !Engine.shouldKeepAcceptedEntry("crkjybheq")),
+            ("accepted: 'rfr' — детектор и так конвертирует", !Engine.shouldKeepAcceptedEntry("rfr")),
+            ("accepted: 'ytn' — детектор и так конвертирует", !Engine.shouldKeepAcceptedEntry("ytn")),
+            ("accepted: 'main.py' — не буквы", !Engine.shouldKeepAcceptedEntry("main.py")),
+            ("accepted: 'here' — словарное EN", !Engine.shouldKeepAcceptedEntry("here")),
+            ("accepted: 'руку' — словарное RU", !Engine.shouldKeepAcceptedEntry("руку")),
+            ("accepted: 'qwx' — валидное несловарное, детектор не трогает", Engine.shouldKeepAcceptedEntry("qwx")),
+        ]
+        for (name, got) in accChecks {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [accepted] \(name)\(got ? "" : " !!")\n"
+        }
+        // файловая обёртка — только на временном файле (живой accepted.txt не трогаем)
+        let tmp = NSTemporaryDirectory() + "os_selftest_accepted_\(getpid()).txt"
+        try? "pf,sk\nqwx\nrfr\nqwx\n".write(toFile: tmp, atomically: true, encoding: .utf8)
+        let removed = Engine.sanitizeAcceptedFile(atPath: tmp)
+        let after = (try? String(contentsOfFile: tmp, encoding: .utf8)) ?? "<read error>"
+        let again = Engine.sanitizeAcceptedFile(atPath: tmp)
+        try? FileManager.default.removeItem(atPath: tmp)
+        let fileOk = removed == 3 && after == "qwx\n" && again == 0
+        if !fileOk { fails += 1 }
+        sb += "\(fileOk ? "PASS" : "FAIL"): [accepted] файл: переписан один раз, осталось 'qwx'\(fileOk ? "" : " !! removed=\(String(describing: removed)) again=\(String(describing: again)) after='\(after)'")\n"
+
         // --- SPEC v3: словность одиночных букв и PossibleWord из корпуса ---
         let v3checks: [(String, Bool, Bool)] = [
             ("singles: 'а' — слово RU",        WordDict.hasSingleLetterWord("а", 0), true),
@@ -233,9 +333,12 @@ public enum SelfTest {
         return fails == 0 ? 0 : 1
     }
 
-    /// «--simtest ghbdtn»: прогон строки через настоящие установленные раскладки.
+    /// «--simtest ghbdtn» / «--simtest руддщ»: прогон строки через настоящие установленные раскладки
+    /// и НАСТОЯЩЕЕ ядро решения `Engine.evaluateWord` (как при пробеле после слова).
+    /// Раскладка ввода — по буквам строки (кириллица = набрано в RU).
     public static func simulate(_ typed: String, sensitivity: Double) -> Int {
-        let keys = buildKeys(typed, isRu: false)
+        let typedIsRu = LanguageTables.langOf(typed) == 0
+        let keys = buildKeys(typed, isRu: typedIsRu)
         if keys.isEmpty {
             print("unknown characters")
             return 2
@@ -250,41 +353,29 @@ public enum SelfTest {
             print("only one layout installed - nothing to decide")
             return 0
         }
-        let cur = cands[0]
-        guard let best = cands.dropFirst().filter({ $0.lang >= 0 }).max(by: { $0.score < $1.score }) else {
-            print("no candidate")
+        // текущая — раскладка языка ввода (иначе на EN-first системе 'руддщ' дало бы cur = 'hello')
+        let wantLang = typedIsRu ? 0 : 1
+        let cur = cands.first(where: { $0.lang == wantLang }) ?? cands[0]
+        if cur.lang < 0 {
+            print("DECISION: keep '\(cur.text)' (cur unknown)")
             return 0
         }
-        let conv = LanguageTables.shouldConvert(curText: cur.text, curLang: cur.lang, curScore: cur.score,
-                                                bestText: best.text, bestLang: best.lang, bestScore: best.score,
-                                                sensitivity: sensitivity)
-        print(conv ? "DECISION: convert '\(cur.text)' -> '\(best.text)' (\(best.name))"
-                   : "DECISION: keep '\(cur.text)'")
+        guard let best = cands.filter({ $0.layoutID != cur.layoutID && $0.lang >= 0 }).max(by: { $0.score < $1.score }) else {
+            print("DECISION: keep '\(cur.text)' (no candidate)")
+            return 0
+        }
+        let d = Engine.evaluateWord(keys, curText: cur.text, curLang: cur.lang, curScore: cur.score,
+                                    bestText: best.text, bestLang: best.lang, bestScore: best.score,
+                                    resendKey: KeyCodeMap.space, resendShift: false, wordStartClean: true,
+                                    manual: false, acceptedWord: false, minWordLen: 3, sensitivity: sensitivity)
+        for note in d.notes { print(note) }
+        print(d.convert ? "DECISION: convert '\(cur.text)' -> '\(d.bestText)' (\(best.name))"
+                        : "DECISION: keep '\(cur.text)' (\(d.reason))")
         return 0
     }
 
+    /// Клавиши строки в раскладке ввода; Shift — у заглавных и Shift-знаков (`:<>"{}~`).
     static func buildKeys(_ typed: String, isRu: Bool) -> [KeyRec] {
-        var keys: [KeyRec] = []
-        for ch in typed {
-            let code = CharMaps.keyCode(ofChar: ch, fromRu: isRu)
-            if code < 0 { return [] }
-            keys.append(KeyRec(code, ch.isUppercase, false))
-        }
-        return keys
-    }
-
-    /// Как эта же последовательность клавиш выглядит в другой раскладке.
-    static func mapAll(_ typed: String, fromRu: Bool) -> String {
-        var sb = ""
-        for ch in typed.lowercased() {
-            if let i = (fromRu ? CharMaps.ru : CharMaps.en).firstIndex(of: ch) {
-                let pos = (fromRu ? CharMaps.ru : CharMaps.en).distance(from: (fromRu ? CharMaps.ru : CharMaps.en).startIndex, to: i)
-                let src = fromRu ? CharMaps.en : CharMaps.ru
-                sb.append(String(Array(src)[pos]))
-            } else {
-                sb.append("?")
-            }
-        }
-        return sb
+        Engine.keysOfText(typed, fromRu: isRu)
     }
 }

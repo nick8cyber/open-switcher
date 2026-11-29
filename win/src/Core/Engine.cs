@@ -1638,7 +1638,8 @@ namespace OpenSwitcher.Core
             }
 
             // Кулдаун после ручной правки (до оценки слова)
-            if (!manual && !acceptedWord && unchecked(Environment.TickCount - _noFlipUntil) < 0)
+            // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
+            if (!manual && unchecked(Environment.TickCount - _noFlipUntil) < 0)
             {
                 Log("convert skip: cool-down after manual fix");
                 return false;
@@ -2025,7 +2026,8 @@ namespace OpenSwitcher.Core
                 d.Notes.Add("convert: ru all-caps word ('" + curText + "' -> '" + bestText + "')");
             }
 
-            if (gated && curLang == 1 && IsDomainOrFileName(curText, bestCore))
+            // v1.3.1: домены/файлы защищены и для выученных слов (accepted.txt не обходит эти ворота)
+            if (!manual && curLang == 1 && IsDomainOrFileName(curText, bestCore))
             {
                 d.Reason = "domain/filename ('" + curText + "')";
                 return d;
@@ -2188,6 +2190,113 @@ namespace OpenSwitcher.Core
                 }
             }
             return true;
+        }
+
+        // ------------------------------------------------------------------ v1.3.1: санитизация accepted.txt
+        // ВНИМАНИЕ: строгий C# 5 (csc .NET 4.0).
+
+        /// <summary>Клавиши слова, набранного в ru/en раскладке по статическим картам ЙЦУКЕН/QWERTY
+        /// (Shift — у заглавных букв и Shift-знаков :&lt;&gt;"{}~). Пустой список — символ вне карт.</summary>
+        public static List<KeyRec> KeysOfText(string text, bool fromRu)
+        {
+            var keys = new List<KeyRec>();
+            if (string.IsNullOrEmpty(text)) return keys;
+            string upper = fromRu ? CharMaps.RuUpper : CharMaps.EnUpper;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                int vk = CharMaps.VkOfChar(ch, fromRu);
+                if (vk == 0) return new List<KeyRec>();
+                keys.Add(new KeyRec(vk, upper.IndexOf(ch) >= 0, false));
+            }
+            return keys;
+        }
+
+        /// <summary>Оставить ли запись accepted.txt (миграция DefaultsV 10). Запись живёт, ТОЛЬКО если она:
+        /// 2…24 чистых буквы одного языка; не словарное слово своего языка; цель проходит TargetShapeOk;
+        /// для RU-набора — canLearnAccepted (не PossibleWord RU и цель из ядра EN); и штатный
+        /// EvaluateWord её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).</summary>
+        public static bool ShouldKeepAcceptedEntry(string raw)
+        {
+            string w = (raw ?? "").Trim().ToLowerInvariant();
+            if (w.Length < 2 || w.Length > 24) return false;
+            if (w != LanguageTables.LettersOnly(w)) return false;
+            int curLang = LanguageTables.LangOf(w);
+            if (curLang < 0 || WordDict.Has(w, curLang)) return false;
+            int bestLang = curLang == 1 ? 0 : 1;
+            string bestText = CharMaps.MapText(w, curLang == 1);
+            if (!TargetShapeOk(bestText)) return false;
+            string bestCore = LanguageTables.LettersOnly(bestText);
+            if (LanguageTables.LangOf(bestCore) != bestLang) return false;
+            if (curLang == 0 && (LanguageTables.PossibleWord(w, 0) || !WordDict.HasCore(bestCore, 1))) return false;
+            List<KeyRec> keys = KeysOfText(w, curLang == 0);
+            if (keys.Count != w.Length) return false;
+            WordDecision d = EvaluateWord(keys, w, curLang, LanguageTables.Score(w, curLang),
+                                          bestText, bestLang, LanguageTables.Score(bestCore, bestLang),
+                                          0x20, false, true, false, false, 3, 1.0);
+            return !d.Convert;
+        }
+
+        /// <summary>Чистая фильтрация строк accepted.txt (без диска): Trim + ToLowerInvariant,
+        /// ShouldKeepAcceptedEntry, дедупликация с сохранением порядка.</summary>
+        public static List<string> SanitizeAcceptedLines(IEnumerable<string> lines)
+        {
+            var seen = new HashSet<string>();
+            var output = new List<string>();
+            if (lines == null) return output;
+            foreach (string line in lines)
+            {
+                string w = (line ?? "").Trim().ToLowerInvariant();
+                if (w.Length == 0 || !seen.Add(w)) continue;
+                if (ShouldKeepAcceptedEntry(w)) output.Add(w);
+            }
+            return output;
+        }
+
+        /// <summary>Однократная санитизация файла accepted.txt (миграция DefaultsV 10) по умолчанию
+        /// в SettingsStore.Dir. Файл переписывается атомарно и ТОЛЬКО при изменении; ошибки I/O гасятся.
+        /// Возвращает число удалённых записей (-1 — файла нет или чтение/запись не удались).</summary>
+        public static int SanitizeAcceptedFile()
+        {
+            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"));
+        }
+
+        public static int SanitizeAcceptedFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return -1;
+                string[] lines = System.IO.File.ReadAllLines(path);
+                var original = new List<string>();
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string w = lines[i].Trim().ToLowerInvariant();
+                    if (w.Length > 0) original.Add(w);
+                }
+                List<string> kept = SanitizeAcceptedLines(lines);
+                bool same = kept.Count == original.Count;
+                for (int i = 0; same && i < kept.Count; i++)
+                    if (kept[i] != original[i]) same = false;
+                if (same) return 0;
+                var sb = new StringBuilder();
+                for (int i = 0; i < kept.Count; i++) sb.Append(kept[i]).Append(Environment.NewLine);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                try
+                {
+                    System.IO.File.Replace(tmp, path, null);
+                }
+                catch (Exception)
+                {
+                    System.IO.File.Copy(tmp, path, true);
+                    System.IO.File.Delete(tmp);
+                }
+                return original.Count - kept.Count;
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
         }
 
         /// <summary>Ретро-флип одиночной буквы (§7): переворачивается, только если набранное —
