@@ -561,7 +561,7 @@ namespace OpenSwitcher.UI
                 e.Graphics.DrawLine(pen, 0, Height - footH, Width, Height - footH);
 
             var verR = new Rectangle(Sc(16), Height - footH, Sc(300), footH);
-            TextRenderer.DrawText(e.Graphics, "OpenSwitcher 1.3.1 · Ru ⇄ En", UiTheme.Font(8.5f, false),
+            TextRenderer.DrawText(e.Graphics, "OpenSwitcher 1.3.2 · Ru ⇄ En", UiTheme.Font(8.5f, false),
                 verR, UiTheme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             base.OnPaint(e);

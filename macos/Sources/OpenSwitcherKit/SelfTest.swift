@@ -333,6 +333,94 @@ public enum SelfTest {
             sb += "\(got ? "PASS" : "FAIL"): [p0-p2] \(name)\(got ? "" : " !!")\n"
         }
 
+        // ---- Онбординг v1.3.2 (SPEC §23.3 п.1): ровно 6 обязательных проверок.
+        let panelUrlOk = PermissionPanels.inputMonitoring.absoluteString ==
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent"
+            && PermissionPanels.accessibility.absoluteString ==
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+            && PermissionPanels.inputMonitoringLegacy.absoluteString.hasSuffix("?Privacy_ListenEvent")
+            && PermissionPanels.accessibilityLegacy.absoluteString.hasSuffix("?Privacy_Accessibility")
+            && ![PermissionPanels.inputMonitoring, PermissionPanels.inputMonitoringLegacy,
+                 PermissionPanels.accessibility, PermissionPanels.accessibilityLegacy]
+                .contains { $0.absoluteString.contains("Privacy_InputMonitoring") }
+
+        func isOther(_ loc: InstallLocationStatus) -> Bool {
+            if case .other = loc { return true }
+            return false
+        }
+        let locApps = AppInstallLocation.classify(bundlePath: "/Applications/OpenSwitcher.app")
+        let locUserApps = AppInstallLocation.classify(bundlePath: "~/Applications/OpenSwitcher.app")
+        let locFirmlink = AppInstallLocation.classify(bundlePath: "/System/Volumes/Data/Applications/OpenSwitcher.app")
+        let locUserAppsOld = AppInstallLocation.classify(bundlePath: "~/ApplicationsOld/OpenSwitcher.app")
+        let locDataBackup = AppInstallLocation.classify(bundlePath: "/System/Volumes/DataBackup/Applications/OpenSwitcher.app")
+        let locTranslocated = AppInstallLocation.classify(bundlePath: "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/OpenSwitcher.app")
+        let locExternalDev = AppInstallLocation.classify(bundlePath: "/Volumes/ExternalSSD/repo/macos/build/OpenSwitcher.app")
+        let locDmg = AppInstallLocation.classify(bundlePath: "/Volumes/OpenSwitcher/OpenSwitcher.app")
+        let locDownloads = AppInstallLocation.classify(bundlePath: "~/Downloads/OpenSwitcher.app")
+        let locationClassifyOk = locApps == .applications && !locApps.needsMove
+            && locUserApps == .applications && !locUserApps.needsMove
+            && locFirmlink == .applications && !locFirmlink.needsMove
+            && isOther(locUserAppsOld) && locUserAppsOld.needsMove
+            && isOther(locDataBackup) && locDataBackup.needsMove
+            && locTranslocated == .translocated && locTranslocated.needsMove
+            && locExternalDev == .devBuild && !locExternalDev.needsMove
+            && locDmg == .diskImage && locDmg.needsMove
+            && isOther(locDownloads) && locDownloads.needsMove
+
+        let onbDenied = OnboardingAssessment.evaluate(
+            location: .other("/tmp/Downloads"), accessibilityGranted: false,
+            listenGranted: false, tapAlive: false)
+        let onbRestartAxOn = OnboardingAssessment.evaluate(
+            location: .applications, accessibilityGranted: true,
+            listenGranted: false, tapAlive: true)
+        let onbRestartAxOff = OnboardingAssessment.evaluate(
+            location: .applications, accessibilityGranted: false,
+            listenGranted: false, tapAlive: true)
+        let onbReady = OnboardingAssessment.evaluate(
+            location: .applications, accessibilityGranted: true,
+            listenGranted: true, tapAlive: true)
+        let onbDevReady = OnboardingAssessment.evaluate(
+            location: .devBuild, accessibilityGranted: true,
+            listenGranted: true, tapAlive: false)
+        let onbDevDenied = OnboardingAssessment.evaluate(
+            location: .devBuild, accessibilityGranted: false,
+            listenGranted: false, tapAlive: false)
+        let onbMoveGranted = OnboardingAssessment.evaluate(
+            location: .diskImage, accessibilityGranted: true,
+            listenGranted: true, tapAlive: true)
+        let onbMoveRestart = OnboardingAssessment.evaluate(
+            location: .translocated, accessibilityGranted: true,
+            listenGranted: false, tapAlive: true)
+
+        let onboardingChecks: [(String, Bool)] = [
+            ("onboarding: якоря PermissionPanels Privacy_ListenEvent + Privacy_Accessibility (без Privacy_InputMonitoring)",
+             panelUrlOk),
+            ("onboarding: классификация AppInstallLocation (firmlink, ~/Applications, границы слэша, внешний devBuild)",
+             locationClassifyOk),
+            ("onboarding: 3 шага при denied + .other",
+             onbDenied.listenState == .denied && !onbDenied.needsRestart
+                 && !onbDenied.allReady && onbDenied.remainingStepsCount == 3),
+            ("onboarding: .needsRestart при tapAlive=true и кеше listenGranted=false (любой порядок тумблеров)",
+             onbRestartAxOn.listenState == .needsRestart && onbRestartAxOn.needsRestart
+                 && onbRestartAxOn.remainingStepsCount == 1
+                 && onbRestartAxOff.listenState == .needsRestart && onbRestartAxOff.needsRestart
+                 && onbRestartAxOff.remainingStepsCount == 2),
+            ("onboarding: allReady и пересчёт remainingStepsCount (.applications / .devBuild)",
+             onbReady.allReady && onbReady.remainingStepsCount == 0
+                 && onbDevReady.allReady && onbDevReady.listenState == .granted
+                 && onbDevReady.remainingStepsCount == 0
+                 && !onbDevDenied.allReady && onbDevDenied.remainingStepsCount == 2),
+            ("onboarding: инвариант — needsRestart или needsMove ⇒ allReady == false",
+             !onbRestartAxOn.allReady && !onbRestartAxOff.allReady
+                 && !onbMoveGranted.allReady && onbMoveGranted.remainingStepsCount == 1
+                 && !onbMoveRestart.allReady && onbMoveRestart.needsRestart
+                 && onbMoveRestart.remainingStepsCount == 2),
+        ]
+        for (name, got) in onboardingChecks {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [p1] \(name)\(got ? "" : " !!")\n"
+        }
+
         sb += fails == 0 ? "ALL TESTS PASSED\n" : "\(fails) TEST(S) FAILED\n"
         try? sb.write(toFile: outPath, atomically: true, encoding: .utf8)
         print(sb, terminator: "")
