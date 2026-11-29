@@ -841,12 +841,15 @@ Manual-путь (Break) в парольных полях работает.
 
 
 Разрешения macOS: Accessibility (`Privacy_Accessibility`, инжекция + AX), Input Monitoring
-(`Privacy_ListenEvent`, чтение событий). Онбординг (`OnboardingWindow.swift`) проверяет
-размещение в `/Applications` с 1-клик переносом через `ditto`, открывает нужные
-панели настроек (`com.apple.settings.PrivacySecurity.extension?...` + legacy fallback),
-показывает честный статус «Нужен перезапуск» при кешировании `CGPreflightListenEventAccess()`
-и включает блок диагностики (`tccutil` / Finder). Без прав — тихая деградация:
-события не читаются/не инжектируются.
+(`Privacy_ListenEvent`, чтение событий). Онбординг
+([`macos/Sources/OpenSwitcherKit/UI/OnboardingWindow.swift`](../macos/Sources/OpenSwitcherKit/UI/OnboardingWindow.swift))
+проверяет размещение в `/Applications` с 1-клик переносом через `ditto`, открывает
+нужные панели настроек (`com.apple.settings.PrivacySecurity.extension?...` + legacy
+fallback), показывает честный статус «Нужен перезапуск» при кешировании
+`CGPreflightListenEventAccess()` и включает блок диагностики (`tccutil` / Finder).
+Без требуемых прав или до переноса в `/Applications` движок не падает и не читает/не
+инжектирует события, а однократно за запуск открывает онбординг (если не задан
+`OS_DISABLE_TAP=1`) и выравнивает готовность по единому предикату `allReady` (§23).
 
 Ключевые отличия поведения: на macOS раскладка может быть per-window/per-app
 (см. System Settings) — семантика «сменил окно» сохраняется. Фонетические
@@ -1057,6 +1060,34 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
     (`--simtest руддщ`: текущая раскладка — по языку ввода). Регрессия п.25–29 и
     юнит-тесты `sanitizeAcceptedLines` входят в SelfTest; `./build.sh arm64`
     завершается `ALL TESTS PASSED`.
+31. (v1.3.2) `PermissionPanels` использует `com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility`
+    и `?Privacy_ListenEvent` (без `Privacy_InputMonitoring`), с fallback на
+    `com.apple.preference.security`.
+32. (v1.3.2) `AppInstallLocation.classify` нормализует симлинки и firmlink
+    `/System/Volumes/Data`: относит `/Applications/...`, `~/Applications/...` и
+    `/System/Volumes/Data/Applications/...` к `.applications`, пути `/.build/`,
+    `/DerivedData/`, `/macos/build/` и не-`.app` к `.devBuild`, `/AppTranslocation/`
+    к `.translocated`, `/Volumes/` к `.diskImage`, прочие папки к `.other(parentDir)`.
+    `needsMove == false` только для `.applications` и `.devBuild`.
+33. (v1.3.2) `OnboardingAssessment.evaluate` возвращает `.granted` только при
+    `listenGranted`, `.needsRestart` при `!listenGranted && tapAlive`, `.denied` при
+    `!listenGranted && !tapAlive`; единый предикат
+    `allReady == !location.needsMove && accessibilityGranted && listenState == .granted`
+    управляет и `Engine.onboardingCheckOnMain()` (плашка «Работаю!» запрещена при
+    `needsRestart` и `needsMove`), и `OnboardingWindowController.showIfNeeded()`.
+34. (v1.3.2) При `location.needsMove == true` ни `accessibilityTrusted(prompt: true)`,
+    ни `CGRequestListenEventAccess()` не вызываются; при `!location.needsMove` нажатие
+    кнопки открытия соответствующей панели однократно за сессию окна регистрирует
+    приложение в TCC и затем открывает панель настроек.
+35. (v1.3.2) `moveToApplications` выполняет атомарную замену через staging на том же
+    томе (`ditto` → снятие `com.apple.quarantine` → `codesign --verify --deep --strict` →
+    `replaceItemAt`/`moveItem`) и обновляет `LaunchAgent` (`Autostart`) при включённом
+    автозапуске; `relaunchApp` передаёт аргументы позиционно (`$1`, `$2`) с ограниченным
+    таймаутом (`≤ 6 с`) и выходит без блокировки dirty-алертом настроек; `Engine`
+    защищает `tap`/`tapRunLoop` мьютексом `stateLock`; `resetTccAndRelaunch` вызывает
+    `/usr/bin/tccutil reset All com.openswitcher.app` с константным непустым bundle ID
+    вне `main`-потока после модального подтверждения; все 6 проверок онбординга в
+    `SelfTest` проходят (`ALL TESTS PASSED`).
 
 ---
 
@@ -1172,21 +1203,66 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 
 ## 23. Ревизия 1.3.2 (macOS): онбординг и разрешения
 
-1. **`Permissions.swift` (`PermissionPanels`, `AppInstallLocation`, `OnboardingAssessment`):**
-   - Исправлен System Settings anchor для «Мониторинга ввода»:
-     `com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent` (вместо
-     нерабочего `Privacy_InputMonitoring`), с fallback на `com.apple.preference.security`.
-   - Классификация расположения бандла (`applications`, `devBuild`, `translocated`,
-     `diskImage`, `other`) и атомарный 1-клик перенос в `/Applications` через
-     `/usr/bin/ditto` со снятием `com.apple.quarantine` и перезапуском с нового пути.
-   - Трёхуровневая оценка права чтения (`granted`, `needsRestart`, `denied`) и безопасный
-     перезапуск (`relaunchApp`) с ожиданием освобождения `flock` по PID перед `open -n`.
-2. **`Engine.swift` + `OnboardingWindow.swift`:**
-   - `Engine.retryTapIfNeeded()` будит `tapRunLoop` без ожидания 10-секундного таймера,
-     как только появляется Accessibility; окно переходит на `.normal` level, убрана
-     неработающая кнопка «Разрешить», добавлен раскрываемый блок диагностики (`Finder` /
-     подтверждаемый сброс `tccutil`).
-3. **Тесты и версия `1.3.2`:**
-   - В `SelfTest` добавлены 5 проверок онбординга; `UITest` расширен флагами
-     `UI_MOVE`, `UI_RESTART`, `UI_TROUBLESHOOT`. Версия обновлена до `1.3.2` в
-     `macos/build.sh`, `SettingsWindow.swift`, `win/src/UI/SettingsForm.cs`, `macos/README.md` и `docs/SPEC.md`.
+### 23.1. Предикаты расположения бандла и оценки готовности (`macos/Sources/OpenSwitcherKit/Core/Permissions.swift`)
+
+1. **System Settings URL (`PermissionPanels`):**
+   - `accessibility`: `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility` (fallback `com.apple.preference.security?Privacy_Accessibility`).
+   - `inputMonitoring`: `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent` (fallback `com.apple.preference.security?Privacy_ListenEvent`; нерабочий anchor `Privacy_InputMonitoring` запрещён).
+2. **Классификация расположения (`AppInstallLocation.classify(bundlePath:)`):**
+   - Перед проверкой путь нормализуется: раскрываются симлинки (`URL(fileURLWithPath:).resolvingSymlinksInPath().path`), при наличии префикса firmlink `/System/Volumes/Data` он срезается (чтобы `/System/Volumes/Data/Applications/OpenSwitcher.app` нормализовался к `/Applications/OpenSwitcher.app`), аналогично для `~/Applications`.
+   - Нормативная таблица выходов (`InstallLocationStatus`):
+
+| Условие пути (порядок проверки) | Итог | `needsMove` |
+|---|---|---|
+| Начинается с `/Applications/` или `~/Applications/` | `.applications` | `false` |
+| Содержит `/AppTranslocation/` | `.translocated` | `true` |
+| Начинается с `/Volumes/` | `.diskImage` | `true` |
+| Содержит `/.build/`, `/DerivedData/`, `/macos/build/` или не оканчивается на `.app` | `.devBuild` | `false` |
+| Любой другой путь (`~/Downloads`, `~/Desktop` и т.п.) | `.other(parentDir)` | `true` |
+
+3. **Трёхуровневая оценка прав (`OnboardingAssessment.evaluate(location:accessibilityGranted:listenGranted:tapAlive:)`):**
+   - `OnboardingListenState`:
+     - `listenGranted == true` → `.granted`
+     - `listenGranted == false && tapAlive == true` → `.needsRestart` (перехват работает, но `CGPreflightListenEventAccess()` закеширован `false` до перезапуска процесса; не зависит от того, какой переключатель включили первым)
+     - `listenGranted == false && tapAlive == false` → `.denied`
+   - Сводные поля:
+     - `needsRestart = (listenState == .needsRestart)`
+     - `allReady = !location.needsMove && accessibilityGranted && listenState == .granted`
+     - `remainingStepsCount = (location.needsMove ? 1 : 0) + (accessibilityGranted ? 0 : 1) + (listenState == .granted ? 0 : 1)`
+   - **Единый контракт готовности:** `Engine.onboardingCheckOnMain()` и `OnboardingWindowController.showIfNeeded()` обязаны вычислять готовность через `OnboardingAssessment.evaluate(...)`. Пока `assessment.allReady == false` (включая `needsRestart` и `needsMove`), плашка «Работаю! Напечатайте ghbdtn и пробел» и автозакрытие онбординга запрещены, а при `!allReady && !onboardingAutoShown` онбординг открывается автоматически один раз за запуск.
+
+### 23.2. Контракты безопасных операций и UI (`Permissions.swift`, `Settings.swift`, `Engine.swift`, `OnboardingWindow.swift`)
+
+1. **Перенос в `/Applications` (`macos/Sources/OpenSwitcherKit/Core/Permissions.swift`, `macos/Sources/OpenSwitcherKit/Core/Settings.swift`):**
+   - Копирование выполняется исключительно во временный staging-бандл на том же томе (`<destRoot>/.<AppName>.staging-<pid>`) через `/usr/bin/ditto` с `defer`-очисткой staging-пути при любом исходе.
+   - Перед заменой целевого `.app` снимается `com.apple.quarantine` (`/usr/bin/xattr -dr com.apple.quarantine <staging>`) и проверяется целостность подписи (`/usr/bin/codesign --verify --deep --strict <staging>`); при ненулевом коде возврата замена прерывается с `AppMoveError.commandFailed`, оставляя прежнюю копию в `/Applications` нетронутой.
+   - Если `destRoot` недоступен на запись (нет прав администратора / `EACCES`), возвращается явная ошибка `AppMoveError.notWritable(destRoot)` с выводом в UI и предложением кнопки «Показать в Finder».
+   - После успешного `replaceItemAt` / `moveItem` вызывается `Autostart.refreshExecutablePathIfEnabled(<destApp>/Contents/MacOS/OpenSwitcher)` (в `macos/Sources/OpenSwitcherKit/Core/Settings.swift`), обновляющий `~/Library/LaunchAgents/com.openswitcher.app.plist`, только если файл автозапуска уже существует; дубликат уровня `.other` перемещается в Корзину (`trashItem`), не затрагивая образы `/Volumes/` и `/AppTranslocation/`.
+2. **Безопасный перезапуск (`Permissions.relaunchApp` в `macos/Sources/OpenSwitcherKit/Core/Permissions.swift`):**
+   - `/bin/sh` запускается со строгими позиционными параметрами `["-c", script, "openswitcher-relaunch", String(pid), targetPath]` (`"$1"`, `"$2"`, без интерполяции PID и пути в текст скрипта).
+   - Ожидание выхода текущего PID ограничено таймаутом (`60 * 0.1 с = 6 с`): если старый процесс за это время не завершился, helper выходит без вечного висения; после выхода старого процесса и завершения освобождения файлового `flock` делается пауза `0.15 с` и вызывается `open -n "$2"`.
+   - Текущий процесс завершается немедленно через скрытие окон (`NSApp.windows.forEach { $0.orderOut(nil) }`) и `exit(0)` (вместо `NSApp.terminate(nil)`), чтобы dirty-алерт `SettingsWindowController` не заблокировал перезапуск.
+3. **Потокобезопасность `tap` и `tapRunLoop` (`macos/Sources/OpenSwitcherKit/Core/Engine.swift`):**
+   - Поля `_tap: CFMachPort?` и `_tapRunLoop: CFRunLoop?` защищены общим мьютексом `stateLock` во всех чтениях и записях между `main` и потоком `OpenSwitcherTap`.
+   - `Engine.retryTapIfNeeded()` читает ссылку на `tapRunLoop` под `stateLock` и при `tap == nil` ставит задачу в `tapRunLoop` через `CFRunLoopPerformBlock` + `CFRunLoopWakeUp`; создание `createTapPort()` и `CFRunLoopAddSource` выполняется строго на потоке `OpenSwitcherTap` с повторной проверкой `self.tap == nil` (исключает гонку с 10-секундным таймером и утечку второго `CFMachPort`).
+4. **Окно онбординга и защита TCC (`macos/Sources/OpenSwitcherKit/UI/OnboardingWindow.swift`):**
+   - Уровень окна `.normal` (не перекрывает Системные настройки), размер `560×640`.
+   - **Обе** старые кнопки «Разрешить» (и в «Универсальном доступе», и в «Мониторинге ввода») убраны; оставлены прямые действия открытия панелей настроек и явного перезапуска, а также подсказки про ручное добавление кнопкой «+» / перетаскиванием из Finder.
+   - Пока `assessment.location.needsMove == true`, вызов `accessibilityTrusted(prompt: true)` и `Permissions.requestListenEventAccess()` запрещён, чтобы macOS не запоминал временный путь из «Загрузок»/DMG/карантина в TCC. Когда приложение уже в `.applications` или `.devBuild`, нажатие кнопки открытия соответствующей панели однократно за сессию окна (`axPrompted`, `listenPrompted`) вызывает prompt-API для регистрации `OpenSwitcher` в системном списке TCC и затем открывает нужную панель настроек.
+   - Секция диагностики в UI (показ в Finder и кнопка сброса прав) запрашивает модальное подтверждение `NSAlert` и вызывает `Permissions.resetTccAndRelaunch()`, который исполняет `/usr/bin/tccutil reset All com.openswitcher.app` с жёстко зафиксированным непустым bundle ID `"com.openswitcher.app"` на фоновой очереди (`DispatchQueue.global(qos: .userInitiated)`), после чего перезапускает процесс на `main`.
+
+### 23.3. Тесты, версия `1.3.2` и документация
+
+1. **6 обязательных проверок онбординга в `SelfTest` (`macos/Sources/OpenSwitcherKit/SelfTest.swift`):**
+   1) Якоря `PermissionPanels` (`Privacy_ListenEvent` и `Privacy_Accessibility`, отсутствие `Privacy_InputMonitoring`).
+   2) Классификация всех путей `AppInstallLocation.classify`: `/Applications/OpenSwitcher.app`, `~/Applications/OpenSwitcher.app`, firmlink `/System/Volumes/Data/Applications/OpenSwitcher.app`, `/AppTranslocation/`, `/Volumes/`, `/Users/.../Downloads` (`.other`), `macos/build/OpenSwitcher.app` (`.devBuild`), плюс проверка `needsMove`.
+   3) Оценка 3 шагов при `denied` + `.other` (`listenState == .denied`, `remainingStepsCount == 3`).
+   4) Переход в `.needsRestart` при `tapAlive == true` и кеше `listenGranted == false` (в том числе до включения второго тумблера).
+   5) Итоговая готовность `allReady == true` и пересчёт `remainingStepsCount` при `.devBuild` / `listenGranted == true`.
+   6) Проверка инварианта `allReady`: `needsRestart == true` или `location.needsMove == true` гарантирует `allReady == false`.
+2. **Офскрин-рендер `UITest` (`macos/Sources/UITest/main.swift`):**
+   - Размер окна онбординга по умолчанию `560×640` с поддержкой переопределения через `UI_HEIGHT` даже при `UI_PAGE=onboarding`.
+   - Поддерживаемые комбинации env-переменных: `UI_PAGE=onboarding`, `UI_THEME=1` (светлая) / `UI_THEME=2` (тёмная), `UI_DENIED=1`, `UI_MOVE=1`, `UI_RESTART=1`, `UI_STALE=1`, `UI_TROUBLESHOOT=1`; примеры в коде превью используют нейтральные пути без привязки к локальному пользователю.
+3. **Версия `1.3.2` и документация:**
+   - Версия `1.3.2` в `macos/build.sh` (`CFBundleShortVersionString`), `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` и `win/src/UI/SettingsForm.cs` (строго C# 5 строковый литерал).
+   - Актуализированы разделы первого запуска и истории изменений в `README.md` (замена несуществующего «Проверить разрешения» на фактический пункт «Разрешения и диагностика» из `macos/Sources/OpenSwitcherKit/UI/StatusItem.swift`), `macos/README.md` и `docs/SPEC.md`.
