@@ -2218,6 +2218,12 @@ namespace OpenSwitcher.Core
         /// EvaluateWord её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).</summary>
         public static bool ShouldKeepAcceptedEntry(string raw)
         {
+            return ShouldKeepAcceptedEntry(raw, 3, 1.0);
+        }
+
+        /// <summary>ShouldKeepAcceptedEntry с фактическими MinWordLen/Sensitivity пользователя.</summary>
+        public static bool ShouldKeepAcceptedEntry(string raw, int minWordLen, double sensitivity)
+        {
             string w = (raw ?? "").Trim().ToLowerInvariant();
             if (w.Length < 2 || w.Length > 24) return false;
             if (w != LanguageTables.LettersOnly(w)) return false;
@@ -2233,13 +2239,19 @@ namespace OpenSwitcher.Core
             if (keys.Count != w.Length) return false;
             WordDecision d = EvaluateWord(keys, w, curLang, LanguageTables.Score(w, curLang),
                                           bestText, bestLang, LanguageTables.Score(bestCore, bestLang),
-                                          0x20, false, true, false, false, 3, 1.0);
+                                          0x20, false, true, false, false, minWordLen, sensitivity);
             return !d.Convert;
         }
 
         /// <summary>Чистая фильтрация строк accepted.txt (без диска): Trim + ToLowerInvariant,
         /// ShouldKeepAcceptedEntry, дедупликация с сохранением порядка.</summary>
         public static List<string> SanitizeAcceptedLines(IEnumerable<string> lines)
+        {
+            return SanitizeAcceptedLines(lines, 3, 1.0);
+        }
+
+        /// <summary>SanitizeAcceptedLines с фактическими MinWordLen/Sensitivity пользователя.</summary>
+        public static List<string> SanitizeAcceptedLines(IEnumerable<string> lines, int minWordLen, double sensitivity)
         {
             var seen = new HashSet<string>();
             var output = new List<string>();
@@ -2248,7 +2260,7 @@ namespace OpenSwitcher.Core
             {
                 string w = (line ?? "").Trim().ToLowerInvariant();
                 if (w.Length == 0 || !seen.Add(w)) continue;
-                if (ShouldKeepAcceptedEntry(w)) output.Add(w);
+                if (ShouldKeepAcceptedEntry(w, minWordLen, sensitivity)) output.Add(w);
             }
             return output;
         }
@@ -2258,11 +2270,24 @@ namespace OpenSwitcher.Core
         /// Возвращает число удалённых записей (-1 — файла нет или чтение/запись не удались).</summary>
         public static int SanitizeAcceptedFile()
         {
-            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"));
+            return SanitizeAcceptedFile(null, 3, 1.0);
+        }
+
+        /// <summary>Санитизация accepted.txt в SettingsStore.Dir с фактическими MinWordLen/Sensitivity.</summary>
+        public static int SanitizeAcceptedFile(int minWordLen, double sensitivity)
+        {
+            return SanitizeAcceptedFile(null, minWordLen, sensitivity);
         }
 
         public static int SanitizeAcceptedFile(string path)
         {
+            return SanitizeAcceptedFile(path, 3, 1.0);
+        }
+
+        /// <summary>path == null — accepted.txt в SettingsStore.Dir.</summary>
+        public static int SanitizeAcceptedFile(string path, int minWordLen, double sensitivity)
+        {
+            if (path == null) path = System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt");
             try
             {
                 if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return -1;
@@ -2273,7 +2298,7 @@ namespace OpenSwitcher.Core
                     string w = lines[i].Trim().ToLowerInvariant();
                     if (w.Length > 0) original.Add(w);
                 }
-                List<string> kept = SanitizeAcceptedLines(lines);
+                List<string> kept = SanitizeAcceptedLines(lines, minWordLen, sensitivity);
                 bool same = kept.Count == original.Count;
                 for (int i = 0; same && i < kept.Count; i++)
                     if (kept[i] != original[i]) same = false;

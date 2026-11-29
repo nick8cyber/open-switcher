@@ -2350,7 +2350,9 @@ public final class Engine {
     /// 2…24 чистых буквы одного языка; не словарное слово своего языка; цель проходит `targetShapeOk`;
     /// для RU-набора — `canLearnAccepted` (не `possibleWord` RU и цель из ядра EN); и штатный
     /// `evaluateWord` её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).
-    public static func shouldKeepAcceptedEntry(_ raw: String) -> Bool {
+    /// `minWordLen`/`sensitivity` — фактические настройки пользователя (по умолчанию 3 и 1.0).
+    public static func shouldKeepAcceptedEntry(_ raw: String, minWordLen: Int = 3,
+                                               sensitivity: Double = 1.0) -> Bool {
         let w = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard w.count >= 2 && w.count <= 24, w == LanguageTables.lettersOnly(w) else { return false }
         let curLang = LanguageTables.langOf(w)
@@ -2366,20 +2368,21 @@ public final class Engine {
         let d = evaluateWord(keys, curText: w, curLang: curLang, curScore: LanguageTables.score(w, curLang),
                              bestText: bestText, bestLang: bestLang, bestScore: LanguageTables.score(bestCore, bestLang),
                              resendKey: KeyCodeMap.space, resendShift: false, wordStartClean: true,
-                             manual: false, acceptedWord: false, minWordLen: 3, sensitivity: 1.0)
+                             manual: false, acceptedWord: false, minWordLen: minWordLen, sensitivity: sensitivity)
         return !d.convert
     }
 
     /// Чистая фильтрация строк `accepted.txt` (без диска): trim + lowercase, `shouldKeepAcceptedEntry`,
     /// дедупликация с сохранением порядка.
-    public static func sanitizeAcceptedLines(_ lines: [String]) -> [String] {
+    public static func sanitizeAcceptedLines(_ lines: [String], minWordLen: Int = 3,
+                                             sensitivity: Double = 1.0) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
         for line in lines {
             let w = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if w.isEmpty || seen.contains(w) { continue }
             seen.insert(w)
-            if shouldKeepAcceptedEntry(w) { out.append(w) }
+            if shouldKeepAcceptedEntry(w, minWordLen: minWordLen, sensitivity: sensitivity) { out.append(w) }
         }
         return out
     }
@@ -2388,13 +2391,14 @@ public final class Engine {
     /// атомарно и ТОЛЬКО при изменении; ошибки I/O гасятся. Возвращает число удалённых записей
     /// (nil — файла нет или чтение/запись не удались).
     @discardableResult
-    public static func sanitizeAcceptedFile(atPath path: String? = nil) -> Int? {
+    public static func sanitizeAcceptedFile(atPath path: String? = nil, minWordLen: Int = 3,
+                                            sensitivity: Double = 1.0) -> Int? {
         let p = path ?? (SettingsStore.dir + "/accepted.txt")
         guard FileManager.default.fileExists(atPath: p),
               let text = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
         let lines = text.components(separatedBy: .newlines)
         let original = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
-        let kept = sanitizeAcceptedLines(lines)
+        let kept = sanitizeAcceptedLines(lines, minWordLen: minWordLen, sensitivity: sensitivity)
         if kept == original { return 0 }
         let content = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
         do {

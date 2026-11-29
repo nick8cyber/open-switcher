@@ -181,7 +181,8 @@ namespace OpenSwitcher.Core
             // которые штатный детектор сам НЕ конвертирует ('pf,sk', 'rfr', 'main.py', 'here' — удаляются)
             if (s.DefaultsV < 10)
             {
-                Engine.SanitizeAcceptedFile();
+                // с фактическими MinWordLen/Sensitivity пользователя (SPEC §12)
+                Engine.SanitizeAcceptedFile(s.MinWordLen, s.Sensitivity);
                 s.DefaultsV = 10;
                 Save(s);
             }

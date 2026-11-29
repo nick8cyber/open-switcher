@@ -163,6 +163,7 @@ namespace OpenSwitcher
                 new Case("муд",    true,  false, "'vel' не словарное — не трогаем"),
                 new Case("что",    true,  false, "частое русское: цель 'xnj' не словарная, не трогаем"),
                 new Case("xnj",    false, true,  "цель 'что' словарная, набранное нет — словарь сильнее скоринга", "что"),
+                new Case("кфп",    true,  true,  "мусор (rag в EN) -> словарное 'rag': короткий гейт пускает", "rag"),
                 new Case("еще",    true,  false, "короткое правильное русское — гейт не пускает"),
                 // v1.3.1 §2.5.1 — регрессия на все 11 классов багов аудита
                 // 1) RU -> EN частые (Запрет №3: никакого PossibleWord набранного)
@@ -232,6 +233,8 @@ namespace OpenSwitcher
             // v1.3.1: санитизация accepted.txt (чистая функция, без диска)
             List<string> cleaned = Engine.SanitizeAcceptedLines(new[]
                 { "pf,sk", "crkjybheq", "rfr", "ytn", "main.py", "here", "руку", "qwx", "  QWX  ", "" });
+            List<string> rfr4 = Engine.SanitizeAcceptedLines(new[] { "rfr" }, 4, 1.0);
+            List<string> rfr3 = Engine.SanitizeAcceptedLines(new[] { "rfr" }, 3, 1.0);
             var accChecks = new[]
             {
                 new object[] { "мусор удалён, 'qwx' сохранён и дедуплицирован", cleaned.Count == 1 && cleaned[0] == "qwx" },
@@ -242,7 +245,10 @@ namespace OpenSwitcher
                 new object[] { "'main.py' — не буквы", !Engine.ShouldKeepAcceptedEntry("main.py") },
                 new object[] { "'here' — словарное EN", !Engine.ShouldKeepAcceptedEntry("here") },
                 new object[] { "'руку' — словарное RU", !Engine.ShouldKeepAcceptedEntry("руку") },
-                new object[] { "'qwx' — валидное несловарное, детектор не трогает", Engine.ShouldKeepAcceptedEntry("qwx") }
+                new object[] { "'qwx' — валидное несловарное, детектор не трогает", Engine.ShouldKeepAcceptedEntry("qwx") },
+                // фактические настройки пользователя: при MinWordLen 4 детектор 'rfr' не трогает — запись нужна
+                new object[] { "'rfr' сохранён при MinWordLen 4", rfr4.Count == 1 && rfr4[0] == "rfr" },
+                new object[] { "'rfr' удалён при MinWordLen 3", rfr3.Count == 0 }
             };
             foreach (object[] r in accChecks)
             {

@@ -155,7 +155,8 @@ public enum SettingsStore {
             // и однократно чистим accepted.txt от мусора старых версий (слепой 15-с таймер 1.2.x):
             // остаются только чистые буквенные несловарные слова, которые штатный детектор
             // сам НЕ конвертирует ('pf,sk', 'crkjybheq', 'rfr', 'main.py', 'here' — удаляются)
-            Engine.sanitizeAcceptedFile()
+            // с фактическими minWordLen/sensitivity пользователя (§12)
+            Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
             s.defaultsV = 13
             migrated = true
         }

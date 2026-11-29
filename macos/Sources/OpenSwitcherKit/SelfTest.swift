@@ -73,6 +73,7 @@ public enum SelfTest {
             Case("муд",    ru: true,  false, "'vel' не словарное — не трогаем"),
             Case("что",    ru: true,  false, "частое русское: цель 'xnj' не словарная, не трогаем"),
             Case("xnj",    ru: false, true,  "цель 'что' словарная, набранное нет — словарь сильнее скоринга", expect: "что"),
+            Case("кфп",    ru: true,  true,  "мусор (rag в EN) -> словарное 'rag': короткий гейт пускает", expect: "rag"),
             // v1.3.1 §2.5.1 — регрессия на все 11 классов багов аудита
             // 1) RU -> EN частые (Запрет №3: никакого possibleWord набранного)
             Case("руддщ",  ru: true,  true,  "RU->EN частое", expect: "hello"),
@@ -149,6 +150,11 @@ public enum SelfTest {
             ("accepted: 'here' — словарное EN", !Engine.shouldKeepAcceptedEntry("here")),
             ("accepted: 'руку' — словарное RU", !Engine.shouldKeepAcceptedEntry("руку")),
             ("accepted: 'qwx' — валидное несловарное, детектор не трогает", Engine.shouldKeepAcceptedEntry("qwx")),
+            // фактические настройки пользователя: при minWordLen 4 детектор 'rfr' не трогает — запись нужна
+            ("accepted: 'rfr' сохранён при minWordLen 4",
+             Engine.sanitizeAcceptedLines(["rfr"], minWordLen: 4, sensitivity: 1.0) == ["rfr"]),
+            ("accepted: 'rfr' удалён при minWordLen 3",
+             Engine.sanitizeAcceptedLines(["rfr"], minWordLen: 3, sensitivity: 1.0).isEmpty),
         ]
         for (name, got) in accChecks {
             if !got { fails += 1 }
