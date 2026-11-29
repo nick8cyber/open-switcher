@@ -15,9 +15,18 @@ public final class Engine {
         set { stateLock.lock(); _s = newValue; stateLock.unlock() }
     }
 
-    private var tap: CFMachPort?
+    // `_tap` / `_tapRunLoop` читаются и пишутся с main и потока OpenSwitcherTap — только под stateLock.
+    private var _tap: CFMachPort?
     private var tapThread: Thread?
-    private var tapRunLoop: CFRunLoop?
+    private var _tapRunLoop: CFRunLoop?
+    private var tap: CFMachPort? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _tap }
+        set { stateLock.lock(); _tap = newValue; stateLock.unlock() }
+    }
+    private var tapRunLoop: CFRunLoop? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _tapRunLoop }
+        set { stateLock.lock(); _tapRunLoop = newValue; stateLock.unlock() }
+    }
 
     /// Единая последовательная очередь синтетического ввода: гарантирует строгий
     /// FIFO-порядок `Backspace × N -> 25 мс settle -> посимвольный Unicode + sep`
@@ -267,7 +276,19 @@ public final class Engine {
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
     }
 
+    /// Пока бандл не в «Программах» (Загрузки, DMG, карантин), тап не создаётся,
+    /// чтобы macOS не запоминал временный путь в TCC.
+    private var tapCreationBlocked: Bool {
+        AppInstallLocation.current().needsMove
+    }
+
     private func startTap() {
+        if tapCreationBlocked {
+            logLine("tap SKIPPED: приложение не в «Программах» — сначала перенос")
+            ensureTapThread()
+            DispatchQueue.main.async { [weak self] in self?.onboardingCheckOnMain() }
+            return
+        }
         guard let port = createTapPort() else {
             logLine("tap FAILED: нет разрешения («Универсальный доступ»)")
             onboardingAutoShown = true
@@ -278,6 +299,19 @@ public final class Engine {
         tap = port
         ensureTapThread(initialPort: port)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in self?.onboardingCheckOnMain() }
+    }
+
+    /// Создаёт тап на текущем (tap-)потоке, если его ещё нет и перенос не требуется.
+    /// Вызывается только на потоке OpenSwitcherTap (10-секундный таймер и `retryTapIfNeeded`).
+    private func createTapOnTapThreadIfNeeded() {
+        guard !tapCreationBlocked, tap == nil else { return }
+        guard let port = createTapPort() else { return }
+        tap = port
+        CFRunLoopAddSource(CFRunLoopGetCurrent(),
+                           CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0), .commonModes)
+        resetTapState()
+        logLine("tap CREATED after permission grant")
+        onboardingCheckAsync()
     }
 
     private func ensureTapThread(initialPort: CFMachPort? = nil) {
@@ -312,13 +346,8 @@ public final class Engine {
                     }
                     self.wdTicks += 1
                     self.onboardingCheckAsync()
-                } else if let port = self.createTapPort() {
-                    self.tap = port
-                    CFRunLoopAddSource(CFRunLoopGetCurrent(),
-                                       CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0), .commonModes)
-                    self.resetTapState()
-                    self.logLine("tap CREATED after permission grant")
-                    self.onboardingCheckAsync()
+                } else {
+                    self.createTapOnTapThreadIfNeeded()
                 }
             }, .commonModes)
             RunLoop.current.run()
@@ -330,8 +359,25 @@ public final class Engine {
     }
 
     private func stopTap() {
-        if let t = tap { CFMachPortInvalidate(t) }
-        tap = nil
+        stateLock.lock()
+        let t = _tap
+        _tap = nil
+        stateLock.unlock()
+        if let t = t { CFMachPortInvalidate(t) }
+    }
+
+    /// Немедленно пытается создать event tap на tap-потоке, если разрешения только что выданы
+    /// (вызывается 1-секундным тиком окна онбординга). Пока нужен перенос — ничего не делает.
+    public func retryTapIfNeeded() {
+        stateLock.lock()
+        let rl = _tapRunLoop
+        let hasTap = _tap != nil
+        stateLock.unlock()
+        guard let rl = rl, !hasTap, !tapCreationBlocked else { return }
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            self?.createTapOnTapThreadIfNeeded()
+        }
+        CFRunLoopWakeUp(rl)
     }
 
     public var currentAppName: String { fgProc }
@@ -394,10 +440,16 @@ public final class Engine {
     }
 
     private func onboardingCheckOnMain() {
-        guard onboardingAllowed, tapThread != nil else { return }
+        guard onboardingAllowed else { return }
         let tapOk = tap != nil
         let axOk = accessibilityTrusted(prompt: false)
-        if !tapOk || !axOk {
+        let assessment = OnboardingAssessment.evaluate(
+            location: AppInstallLocation.current(),
+            accessibilityGranted: axOk,
+            listenGranted: Permissions.listenEventGranted(),
+            tapAlive: tapOk
+        )
+        if !assessment.allReady {
             if !onboardingAutoShown {
                 onboardingAutoShown = true
                 Self.showOnboarding()

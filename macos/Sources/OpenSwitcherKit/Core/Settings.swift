@@ -280,8 +280,30 @@ public enum Autostart {
             try? FileManager.default.removeItem(atPath: plistPath)
             return
         }
-        let exe = xmlEscape(Bundle.main.executableURL?.path ?? CommandLine.arguments[0])
-        let plist = """
+        let plist = plistContents(executablePath: Bundle.main.executableURL?.path ?? CommandLine.arguments[0])
+        try? FileManager.default.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent,
+                                                 withIntermediateDirectories: true)
+        _ = Process.runSync("/bin/launchctl", ["bootout", domain, plistPath])
+        _ = Process.runSync("/bin/launchctl", ["unload", plistPath])
+        try? plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
+        if Process.runSync("/bin/launchctl", ["bootstrap", domain, plistPath]) != 0 {
+            _ = Process.runSync("/bin/launchctl", ["load", plistPath])
+        }
+    }
+
+    /// После переноса бандла (`AppInstallLocation.moveToApplications`) обновляет путь
+    /// исполняемого файла в `LaunchAgent`, если автозапуск включён. Только атомарная
+    /// перезапись plist на диске: `launchctl` здесь не вызывается (bootout убил бы текущий
+    /// процесс, а bootstrap при `RunAtLoad` конкурировал бы с `open -n` из `relaunchApp`).
+    public static func refreshExecutablePathIfEnabled(_ exePath: String) {
+        guard FileManager.default.fileExists(atPath: plistPath) else { return }
+        let plist = plistContents(executablePath: exePath)
+        try? plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
+    }
+
+    static func plistContents(executablePath: String) -> String {
+        let exe = xmlEscape(executablePath)
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
@@ -294,14 +316,6 @@ public enum Autostart {
         </dict>
         </plist>
         """
-        try? FileManager.default.createDirectory(atPath: (plistPath as NSString).deletingLastPathComponent,
-                                                 withIntermediateDirectories: true)
-        _ = Process.runSync("/bin/launchctl", ["bootout", domain, plistPath])
-        _ = Process.runSync("/bin/launchctl", ["unload", plistPath])
-        try? plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
-        if Process.runSync("/bin/launchctl", ["bootstrap", domain, plistPath]) != 0 {
-            _ = Process.runSync("/bin/launchctl", ["load", plistPath])
-        }
     }
 
     private static func xmlEscape(_ s: String) -> String {
