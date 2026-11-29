@@ -62,19 +62,22 @@ public final class ConvertPopup: NSPanel {
         setFrameOrigin(NSPoint(x: x, y: y))
         alphaValue = 1
         orderFrontRegardless()
-        timer = Timer.scheduledTimer(withTimeInterval: step, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: step, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.age += self.step
             if self.age < 1.4 { return }
             let fade = (self.age - 1.4) / 0.3
             if fade >= 1 {
                 self.timer?.invalidate()
+                self.timer = nil
                 self.close()  // окно уходит из NSApp.windows, а не только с экрана
                 if ConvertPopup.current === self { ConvertPopup.current = nil }
                 return
             }
             self.alphaValue = 1 - fade
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private final class PopupView: NSView {

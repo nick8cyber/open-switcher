@@ -33,7 +33,7 @@ public final class Settings {
     public var hotAutoToggleMods: Int = 0
     public var hotPasteVk: Int = 0x09            // «V» — вставить без форматирования (как в Caramba)
     public var hotPasteMods: Int = HK.CMD | HK.SHIFT
-    public var lockAutoAfterManualSwitch = true
+    public var lockAutoAfterManualSwitch = false
     public var doubleShiftSwitch = true
 
     // --- жесты «как в Caramba»
@@ -52,7 +52,7 @@ public final class Settings {
     public var exclusions = Settings.defaultMacExclusions
     public var pasteConvertApps = "" // устаревшее ini-поле (сохранено для совместимости чтения/записи)
     public var themeMode = 0 // 0 системная / 1 светлая / 2 тёмная
-    public var defaultsV = 12
+    public var defaultsV = 13
 
     public init() {}
 
@@ -106,7 +106,16 @@ public enum SettingsStore {
 
     public static func load() -> Settings {
         var s = Settings()
-        guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else { return s }
+        guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else {
+            // settings.ini нет, но accepted.txt есть — апгрейд с v1.2.x без сохранённых
+            // настроек: однократная санитизация (миграция defaultsV 13) и save(s) фиксирует
+            // DefaultsV=13. Чистая установка (нет accepted.txt) — без записи.
+            if FileManager.default.fileExists(atPath: dir + "/accepted.txt") {
+                Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
+                save(s)
+            }
+            return s
+        }
         for line in text.components(separatedBy: .newlines) { applyLine(s, line) }
         migrate(&s)
         return s
@@ -146,6 +155,18 @@ public enum SettingsStore {
             }
             s.pasteConvertApps = ""
             s.defaultsV = 12
+            migrated = true
+        }
+        if s.defaultsV < 13 {
+            // defaultsV 13: синхронизация дефолта со SPEC §6.3/§18 и Windows —
+            // сбрасываем принудительно включённый в v11 lockAutoAfterManualSwitch в false
+            s.lockAutoAfterManualSwitch = false
+            // и однократно чистим accepted.txt от мусора старых версий (слепой 15-с таймер 1.2.x):
+            // остаются только чистые буквенные несловарные слова, которые штатный детектор
+            // сам НЕ конвертирует ('pf,sk', 'crkjybheq', 'rfr', 'main.py', 'here' — удаляются)
+            // с фактическими minWordLen/sensitivity пользователя (§12)
+            Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
+            s.defaultsV = 13
             migrated = true
         }
         if migrated { save(s) }

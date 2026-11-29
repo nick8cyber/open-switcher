@@ -88,7 +88,18 @@ namespace OpenSwitcher.Core
             // чтобы обратный переворот срабатывал, а набранные в EN не считались несловарными
             "ctrl alt shift esc del tab caps " +
             "api sdk cli gui url ssh ssl sql css html json yaml http https git npm pip " +
-            "app dev pro max min log cfg env var tmp msg btn img";
+            "app dev pro max min log cfg env var tmp msg btn img " +
+            // v1.3.1: современная Dev/IT/AI-лексика, которой нет в корпусе киносубтитров
+            // (без неё 'сфддифсл'->'callback', 'вщслук'->'docker' не конвертировались)
+            "claude cursor xcode swiftui nextjs prisma vercel supabase tailwind vitest pytest eslint biome " +
+            "docker kubectl podman ollama gemini chatgpt openai anthropic deepseek llama mistral macos " +
+            "github gitlab bitbucket readme config configs webhook webhooks payload payloads backend " +
+            "frontend fullstack devops linter linters bundler hotfix bugfixes refactor refactored refactoring " +
+            "commits merging rebased worktree worktrees subagent subagents workflow workflows plugin plugins " +
+            "prompts tokens latency async await struct structs enum enums func impl trait crate cargo rustc " +
+            "golang pnpm yarn deno tsx jsx vue nuxt svelte astro redis postgres sqlite mongodb clickhouse " +
+            "kafka grpc oauth jwt cors csrf ssrf idor rbac oidc saml passkey totp nginx caddy traefik " +
+            "systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks";
 
         private static readonly HashSet<string> Ru = Make(RuSrc);
         private static readonly HashSet<string> En = Make(EnSrc);
@@ -117,18 +128,22 @@ namespace OpenSwitcher.Core
 
         /// <summary>Решения v3/v4 — исключены навсегда (расширения словаря их не возвращают):
         /// 'iban' — RU-прочтение с тех же клавиш = «шифт» (96f7c2b);
-        /// 'gemin' — шум из субтитров, блокировавший опечатку в 'gemini'.</summary>
-        private static readonly HashSet<string> V3Removed = new HashSet<string> { "iban", "gemin" };
+        /// 'gemin' — шум из субтитров, блокировавший опечатку в 'gemini';
+        /// 'сфе' мешало 'cat'; 'dthe'/'hert'/'ffff' — OCR-мусор субтитров (v1.3.1).</summary>
+        private static readonly HashSet<string> V3Removed = new HashSet<string> { "iban", "gemin", "сфе", "dthe", "hert", "ffff" };
 
         /// <summary>Закрытый белый список частых русских 2-буквенных слов, разрешённых к авто-конвертации
         /// из EN->RU при MinWordLen = 3 (только если их EN-прочтение не является английским словом/сокращением).</summary>
         private static readonly HashSet<string> RuTwoLetterAuto = Make(
-            "не на да но ты мы вы он же бы то ли ну ни до из за от по со во об ко ее ей им их уж ой ай эй ух ах ох"
+            // 'мы' намеренно НЕ включено: его EN-прочтение 'vs' защищено (v1.3.1, паритет с WordDict.swift)
+            "да не но он ты вы то за на по от из же бы ну ок ли ни до со во ко об уж ее ей им их ой ай ах ох ух эй"
         );
 
         /// <summary>Двухбуквенные EN-слова и частые IT-сокращения, которые НИКОГДА не авто-конвертируем в RU.</summary>
         private static readonly HashSet<string> EnTwoLetterProtected = Make(
-            "am an as at be by do go he hi id if in io ip is it js me my no of oh ok on or os pc pr qa re so to tv ui uk up us vm vs we ux ai hr ts py sh db ci cd ml dl cv cc"
+            // список 1-в-1 с WordDict.swift (v1.3.1)
+            "in on to no so it is at by or of as an am we he me my us if up do go be hi ok oh ah eh yo vs id ip " +
+            "os ui ux qa ai pr hr js ts py sh db ci cd vm ml dl cv tv pc io re cc uk"
         );
 
         /// <summary>Разрешён ли авто-переворот 2-буквенного слова (только однозначные EN->RU пары, не в ALL_CAPS).</summary>

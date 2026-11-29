@@ -66,7 +66,16 @@ public enum WordDict {
         project projects issue issues ticket commit branch merge release update \
         updates error errors better well done \
         ctrl alt shift esc del tab caps api sdk cli gui url ssh ssl sql css html json yaml \
-        http https git npm pip app dev pro max min log cfg env var tmp msg btn img
+        http https git npm pip app dev pro max min log cfg env var tmp msg btn img \
+        claude cursor xcode swiftui nextjs prisma vercel supabase tailwind vitest pytest eslint biome \
+        docker kubectl podman ollama gemini chatgpt openai anthropic deepseek llama mistral macos \
+        github gitlab bitbucket readme config configs webhook webhooks payload payloads backend \
+        frontend fullstack devops linter linters bundler hotfix bugfixes refactor refactored refactoring \
+        commits merging rebased worktree worktrees subagent subagents workflow workflows plugin plugins \
+        prompts tokens latency async await struct structs enum enums func impl trait crate cargo rustc \
+        golang pnpm yarn deno tsx jsx vue nuxt svelte astro redis postgres sqlite mongodb clickhouse \
+        kafka grpc oauth jwt cors csrf ssrf idor rbac oidc saml passkey totp nginx caddy traefik \
+        systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks
         """
 
     static let ru: Set<String> = Make(ruSrc)
@@ -83,8 +92,9 @@ public enum WordDict {
     static let enHuge: Set<String> = Make(WordDataHuge.enHugeAll)
 
     /// Deny-list мусорных токенов из субтитровых корпусов ('iban' = клавиши «шифт»;
-    /// 'gemin' = обрубок 'gemini', ломавший недописанное «пуьшт»).
-    static let v3Removed: Set<String> = ["iban", "gemin"]
+    /// 'gemin' = обрубок 'gemini', ломавший недописанное «пуьшт»; 'сфе' мешало 'cat';
+    /// 'dthe'/'hert'/'ffff' — OCR-мусор субтитров, v1.3.1).
+    static let v3Removed: Set<String> = ["iban", "gemin", "сфе", "dthe", "hert", "ffff"]
 
     /// Закрытый белый список частых 2-буквенных русских слов для безопасного авто-переворота
     /// при MinWordLen >= 3 (исключает случайные срабатывания вроде TV -> ЕМ, CV -> СМ).
@@ -92,15 +102,18 @@ public enum WordDict {
         "да", "не", "но", "он", "ты", "вы", "то", "за", "на", "по",
         "от", "из", "же", "бы", "ну", "ок", "ли", "ни", "до", "со",
         "во", "ко", "об", "уж", "ее", "ей", "им", "их", "ой",
+        "ай", "ах", "ох", "ух", "эй",
+        // 'мы' намеренно НЕ включено: его EN-прочтение 'vs' защищено (v1.3.1, паритет с WordDict.cs)
     ]
 
     /// Защищённые 2-буквенные английские слова и IT-сокращения (никогда не конвертируются автоматически).
+    /// Список 1-в-1 с `WordDict.cs` (v1.3.1).
     static let enTwoLetterProtected: Set<String> = [
         "in", "on", "to", "no", "so", "it", "is", "at", "by", "or", "of",
         "as", "an", "am", "we", "he", "me", "my", "us", "if", "up", "do",
         "go", "be", "hi", "ok", "oh", "ah", "eh", "yo", "vs", "id", "ip",
         "os", "ui", "ux", "qa", "ai", "pr", "hr", "js", "ts", "py", "sh",
-        "db", "ci", "cd", "vm", "ml", "dl", "cv", "tv", "pc", "io", "re", "cc",
+        "db", "ci", "cd", "vm", "ml", "dl", "cv", "tv", "pc", "io", "re", "cc", "uk",
     ]
 
     /// Однобуквенные слова языка (предлоги/союзы) — «неприкасаемые» Caramba.

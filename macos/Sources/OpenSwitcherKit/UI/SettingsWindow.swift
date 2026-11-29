@@ -80,7 +80,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             case .alertThirdButtonReturn:
                 return false
             default:
-                break // «Не сохранять» — закрываем без применения
+                // «Не сохранять» — откатываем превью темы обратно к сохранённому режиму
+                UiTheme.shared.applyMode(engine.s.themeMode)
+                ThemeEnv.shared.refresh()
             }
         }
         return true
@@ -1176,7 +1178,7 @@ struct Footer: View {
     var body: some View {
         let t = theme.t
         HStack(spacing: 10) {
-            Text("OpenSwitcher 1.3.0 · Ru ⇄ En")
+            Text("OpenSwitcher 1.3.1 · Ru ⇄ En")
                 .font(.system(size: 10))
                 .foregroundColor(t.dim)
             Spacer()

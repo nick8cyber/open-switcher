@@ -78,11 +78,10 @@ namespace OpenSwitcher.Core
 
         // точка отката последней автозамены
         private bool _undoPending;
-        private bool _undoFromAuto;          // true = точка поставлена авто-конвертацией (для авто-отказа по BS/Ctrl+Z)
-        private bool _autoRejectEligible;    // P0-4: выживает ТОЛЬКО на серии чистых BS или мгновенных Ctrl+Z / Ctrl+BS
+        private bool _undoFromAuto;          // true = точка поставлена авто-конвертацией (для мгновенного Ctrl+Z)
+        private bool _autoRejectEligible;    // живёт только до первой правки/ввода после автозамены
         private string _undoText = "";       // что было набрано (до замены)
         private int _undoLen;                // длина заменённого текста (сколько стирать)
-        private int _undoErasedByBs;         // сколько символов заменённого слова юзер уже стёр Backspace'ом
         private string _undoPrefix = "";     // ретро-флип: исходная буква+пробел перед словом ('f␣'), вернуть при откате
         private int _undoPrefixLen;          // ... и длина напечатанного вместо неё («а␣» = 2)
         private string _undoSepText = "";    // разделитель после слова, как его напечатал юзер (в старой раскладке)
@@ -549,8 +548,8 @@ namespace OpenSwitcher.Core
                 // guard отката: считаем ЛЮБЫЕ реальные нажатия — даже в suppress-окне
                 // после автозамены (иначе Break после быстрой печати портит текст).
                 // Исключения: модификаторы (они не «набор»), сам хоткей отката,
-                // хоткей «исправить слово» и Backspace при ожидающемся откате
-                // (иначе Backspace-отмена никогда не срабатывает). Без исключения
+                // хоткей «исправить слово» и мгновенный Ctrl+Z при ожидающемся откате
+                // (иначе системное Undo никогда не распознаётся). Без исключения
                 // хоткея Ctrl+Space его собственное нажатие засчитывалось как
                 // «набор после слова», и точный путь (каретка сразу после слова)
                 // никогда не срабатывал — всегда шло выделение слева.
@@ -559,7 +558,7 @@ namespace OpenSwitcher.Core
                                (Native.GetAsyncKeyState(0x10) & 0x8000) == 0 &&
                                (k.flags & Native.LLKHF_ALTDOWN) == 0;
                 if (msg == Native.WM_KEYDOWN && treatAsReal && !IsModifierVk(k.vkCode) && !IsUndoHotkey(k) &&
-                    !IsFixWordHotkey(k) && !(_undoPending && ((k.vkCode & 0xFF) == 0x08 || isCtrlZ)))
+                    !IsFixWordHotkey(k) && !(_undoPending && isCtrlZ))
                     _keysSinceUndoPoint++;
 
                 // лок живёт только внутри сеанса набора, при котором сработал: пауза
@@ -611,6 +610,13 @@ namespace OpenSwitcher.Core
                     {
                         _suppressUntil = 0;
                         if (!OnKeyDown(k)) return SwallowKey;
+                    }
+                    else if (!IsModifierVk(k.vkCode) && TrySwallowGapKey(svk,
+                             (Native.GetAsyncKeyState(0x10) & 0x8000) != 0,
+                             (Native.GetAsyncKeyState(0x14) & 0x0001) != 0,
+                             HeldCmdMods(k)))
+                    {
+                        return SwallowKey;
                     }
                     else if (!IsModifierVk(k.vkCode) && IsLetterVk(svk))
                     {
@@ -693,7 +699,7 @@ namespace OpenSwitcher.Core
                         _boundaryClean = plainSp;
                         _buf.Clear();
                     }
-                    else if (svk == 0x08) // Backspace: даём OnKeyDown единую обработку отката и стирания хвоста
+                    else if (svk == 0x08) // Backspace: даём OnKeyDown единую обработку редактирования и хвоста
                     {
                         if (_undoPending && _undoFromAuto && _autoRejectEligible)
                         {
@@ -756,7 +762,7 @@ namespace OpenSwitcher.Core
             // конвертация/откат стирали на столько символов меньше
             foreach (KeyRec rec in _gapBuf)
             {
-                if (_buf.Count == 0) { _wordStartClean = _boundaryClean; _bufStartHkl = _fgHkl; }
+                if (_buf.Count == 0) { _wordStartClean = _boundaryClean; _bufStartHkl = _gapHkl; }
                 _buf.Push(rec);
                 if (_undoPending && !_undoTailBroken)
                 {
@@ -768,18 +774,61 @@ namespace OpenSwitcher.Core
             _gapBuf.Clear();
         }
 
+        /// <summary>Обработать клавишу в окне лага раскладки. true — клавиша проглочена
+        /// в gap-буфер; false — gap не активен, уже закрыт или эта клавиша должна пройти дальше.</summary>
+        private bool TrySwallowGapKey(int vk, bool shift, bool caps, bool heldMods)
+        {
+            if (!_gapActive) return false;
+            UpdateForeground();
+            if (!_gapActive) return false;
+            if (_fgHkl == _gapHkl || unchecked(Environment.TickCount - _gapDeadline) >= 0)
+            {
+                FlushGap();
+                _gapActive = false;
+                return false;
+            }
+            if (IsLetterVk(vk) && !(shift && vk == 0xBD))
+            {
+                // Ctrl/Alt/Win+буква в лаге смены раскладки — команда: в отложенные буквы не пишем
+                if (heldMods)
+                {
+                    FlushGap();
+                    _gapActive = false;
+                    return false;
+                }
+                _gapBuf.Add(new KeyRec(vk, shift, caps));
+                return true;
+            }
+            if (vk == 0x08)
+            {
+                if (_gapBuf.Count == 0)
+                {
+                    _gapActive = false;
+                    return false;
+                }
+                _gapBuf.RemoveAt(_gapBuf.Count - 1);
+                return true;
+            }
+            FlushGap();
+            _gapActive = false;
+            return false;
+        }
+
         /// <summary>Досыл gap-буфера по дедлайну, не дожидаясь следующей клавиши: буквы
         /// в просвете теперь реально глотаются (SwallowKey) — без таймера последняя из них
         /// висела бы невидимой до следующего нажатия.</summary>
         private void ArmGapFlushTimer()
         {
             int gen = ++_gapGen;
-            var t = new System.Windows.Forms.Timer { Interval = 850 };
+            int flushDelay = Math.Max(50, unchecked(_gapDeadline - Environment.TickCount) + 50);
+            var t = new System.Windows.Forms.Timer { Interval = flushDelay };
             t.Tick += delegate
             {
                 t.Stop();
                 t.Dispose();
                 if (gen != _gapGen || !_gapActive) return; // новый тап / окно сменилось / уже досланы
+                UpdateForeground();
+                if (!_gapActive) return;
                 FlushGap();
                 _gapActive = false;
             };
@@ -876,7 +925,7 @@ namespace OpenSwitcher.Core
                     _anyKeySinceShift = true;
                     _tapAlone = false;
                     SwitchToOtherLayout();
-                    _noFlipUntil = Environment.TickCount + 2000;
+                    _noFlipUntil = Environment.TickCount + 450;
                     return true;
                 }
                 _lastShiftDown = now;
@@ -984,48 +1033,8 @@ namespace OpenSwitcher.Core
 
             // ---- компенсация лага смены раскладки: буквы, набранные в просвете
             // до применения смены, перехватываем и доставим уже в целевой раскладке
-            if (_gapActive)
-            {
-                if (_fgHkl == _gapHkl || unchecked(Environment.TickCount - _gapDeadline) >= 0)
-                {
-                    FlushGap();
-                    _gapActive = false;
-                }
-                else
-                {
-                    if (IsLetterVk(vk) && !(shift && vk == 0xBD))
-                    {
-                        // Ctrl/Alt/Win+буква в лаге смены раскладки — команда: в
-                        // отложенные буквы не пишем (та же фантомная 'a'), как есть
-                        if (heldMods)
-                        {
-                            FlushGap();
-                            _gapActive = false;
-                            return true;
-                        }
-                        _gapBuf.Add(new KeyRec(vk, shift, caps));
-                        return false; // глотаем: доставим после применения раскладки
-                    }
-                    if (vk == 0x08)
-                    {
-                        if (_gapBuf.Count == 0)
-                        {
-                            _gapActive = false;
-                        }
-                        else
-                        {
-                            _gapBuf.RemoveAt(_gapBuf.Count - 1);
-                            return false;
-                        }
-                    }
-                    else
-                    {
-                        FlushGap();
-                        _gapActive = false;
-                        // НЕ выходим по return true: даём разделителю/цифре/Enter штатно обработаться ниже!
-                    }
-                }
-            }
+            if (TrySwallowGapKey(vk, shift, caps, heldMods))
+                return false; // глотаем: доставим после применения раскладки
 
             // ---- дальше — только авто-логика; в исключённых приложениях глушим
             if (IsExcludedHere()) { _buf.Clear(); return true; }
@@ -1042,6 +1051,7 @@ namespace OpenSwitcher.Core
                     Defer(delegate { RememberRejected(badZ); RemoveAccepted(badZ); });
                     _noFlipUntil = Environment.TickCount + 5000;
                     _undoPending = false;
+                    FireInfo("Отменено: " + badZ + " · больше не исправлять");
                 }
                 _autoRejectEligible = false;
                 _buf.Clear();
@@ -1130,19 +1140,10 @@ namespace OpenSwitcher.Core
                 return true;
             }
 
-            if (vk == 0x08) // Backspace: забой + распознавание ручного стирания свежей автозамены
+            if (vk == 0x08) // Backspace: обычное редактирование текста (Запрет №7 — не отмена конвертации)
             {
-                if (ctrl || alt || win) // Ctrl+Backspace = удалить слово
+                if (ctrl || alt || win) // Ctrl+Backspace = удалить слово (обычное редактирование, Запрет №7)
                 {
-                    if (_undoPending && _undoFromAuto && _autoRejectEligible && !_undoTailBroken &&
-                        _undoTail.Count == 0 && _keysSinceUndoPoint == 0 &&
-                        unchecked(Environment.TickCount - _undoTick) < 8000)
-                    {
-                        string badW = _undoText;
-                        Log("auto-reject via Ctrl+BS: '" + badW + "'");
-                        Defer(delegate { RememberRejected(badW); RemoveAccepted(badW); });
-                        _noFlipUntil = Environment.TickCount + 5000;
-                    }
                     _autoRejectEligible = false;
                     _buf.Clear();
                     _lastWordSepVk = 0;
@@ -1154,28 +1155,14 @@ namespace OpenSwitcher.Core
                 _buf.Pop();
                 if (_undoPending)
                 {
+                    _autoRejectEligible = false;
                     if (!_undoTailBroken && _undoTail.Count > 0)
                     {
                         _undoTail.RemoveAt(_undoTail.Count - 1);
-                        _autoRejectEligible = false;
                     }
                     else
                     {
                         _undoTailBroken = true;
-                        if (_undoFromAuto && _autoRejectEligible && unchecked(Environment.TickCount - _undoTick) < 8000)
-                        {
-                            _undoErasedByBs++;
-                            int threshold = Math.Max(2, _undoLen - 1);
-                            if (_undoErasedByBs >= threshold)
-                            {
-                                string badBs = _undoText;
-                                Log("auto-reject via BSx" + _undoErasedByBs + ": '" + badBs + "'");
-                                Defer(delegate { RememberRejected(badBs); RemoveAccepted(badBs); });
-                                _noFlipUntil = Environment.TickCount + 5000;
-                                _undoPending = false;
-                                _autoRejectEligible = false;
-                            }
-                        }
                     }
                 }
                 return true;
@@ -1220,10 +1207,21 @@ namespace OpenSwitcher.Core
                 bool cmdMods = ctrl || alt || win;
                 bool modified = cmdMods || shift;
                 bool converted = false;
+                int bufWas = _buf.Count;
 
                 // Префиксы команд/упоминаний/путей при пустом буфере ('/plan', '@nick', '#tag', '$var')
                 bool isSlashPrefix = (vk == 0xBF && !shift && _buf.Count == 0);
-                bool isMentionPrefix = (shift && _buf.Count == 0 && (vk == 0x32 || vk == 0x33 || vk == 0x34));
+                // Открывающая скобка/кавычка при пустом буфере ('(', '[', '"', '«'): граница слова остаётся
+                // чистой — работают '(да)', '(не надо)' и ретро-флип '(а ты)' (v1.3.1)
+                bool isOpeningMark = false;
+                if (!cmdMods && shift && _buf.Count == 0)
+                {
+                    List<KeyRec> markKeys = new List<KeyRec>();
+                    markKeys.Add(new KeyRec(vk, shift, false));
+                    string markCh = LayoutService.Render(_fgHkl, markKeys);
+                    isOpeningMark = markCh == "(" || markCh == "[" || markCh == "\"" || markCh == "«";
+                }
+                bool isMentionPrefix = !isOpeningMark && (shift && _buf.Count == 0 && (vk == 0x32 || vk == 0x33 || vk == 0x34));
                 if (isSlashPrefix || isMentionPrefix) _wordTainted = true;
 
                 if (!converted && !cmdMods && S.AutoConvertOnWordEnd && _buf.Count > 0)
@@ -1241,7 +1239,7 @@ namespace OpenSwitcher.Core
                     _lastWordAt = Environment.TickCount;
                     _lastWordHwnd = _fgHwnd; _lastWordSepVk = vk;
                     _lastWordSepShift = shift;
-                    if (!converted && _autoLocked && vk == 0x20)
+                    if (!converted && _autoLocked)
                         _autoLockedWordsTyped++;
                 }
                 else
@@ -1269,8 +1267,11 @@ namespace OpenSwitcher.Core
                 else _prevSingle = null;
                 if (!converted) _autoRejectEligible = false;
                 if (cmdMods && _undoPending) _undoTailBroken = true;
-                if (plainSpace) _wordTainted = false;
-                _boundaryClean = plainSpace;
+                // Shift+Space (задержанный мизинец на Shift) — тоже чистая граница слова (v1.3.1)
+                bool shiftSpace = vk == 0x20 && shift && !cmdMods;
+                if (plainSpace || shiftSpace) _wordTainted = false;
+                bool keepCleanForOpening = isOpeningMark && bufWas == 0 && _boundaryClean;
+                _boundaryClean = plainSpace || shiftSpace || keepCleanForOpening;
                 _buf.Clear();
                 return !converted; // заменили — разделитель дослали внутри
             }
@@ -1394,10 +1395,10 @@ namespace OpenSwitcher.Core
                 _autoLocked = true;
                 _autoLockedWordsTyped = 0;
             }
-            // и 2 с никаких авто-конвертаций: пока ОС применяет новую раскладку,
+            // 450 мс никаких авто-конвертаций: пока ОС применяет новую раскладку,
             // движок видит СТАРУЮ и переворачивает свеженабранное в обратную
             // сторону ('ith'->«шер» сразу после тапа на EN) — бой 23:26:01
-            _noFlipUntil = Environment.TickCount + 2000;
+            _noFlipUntil = Environment.TickCount + 450;
             // компенсация лага: буквы в просвете доставим в целевой раскладке
             _gapActive = true; _gapHkl = target; _gapBuf.Clear();
             _gapDeadline = Environment.TickCount + 800;
@@ -1609,17 +1610,20 @@ namespace OpenSwitcher.Core
             if (best == null) { Log("convert skip: no candidate"); return false; }
 
             // Умный лок после ручного выбора раскладки: первое слово защищено на 100%,
-            // но если на последующих словах юзер забыл переключиться обратно и набрал >= 4 букв
+            // но если на последующих словах юзер забыл переключиться обратно и набрал >= 3 букв
             // однозначного слова другого языка ('cfqn'->'сайт', 'ghbdtn'->'привет') — снимаем лок.
             if (!manual && S.LockAutoAfterManualSwitch && _autoLocked)
             {
                 string lockBestCore = LanguageTables.LettersOnly(best.Text);
                 string lockCurCore = LanguageTables.LettersOnly(cur.Text);
+                bool lockCurSurfaceOk = cur.Lang == 1
+                    ? IsPlausibleEnSurface(cur.Text, lockCurCore)
+                    : (cur.Text == lockCurCore || (cur.Text.StartsWith(lockCurCore, StringComparison.Ordinal) && cur.Text.Length == lockCurCore.Length + 1));
+                bool lockCurInAnyDict = lockCurSurfaceOk && WordDict.Has(lockCurCore, cur.Lang);
                 bool unambiguousForgot = _autoLockedWordsTyped >= 1 &&
-                                         word.Count >= 4 &&
+                                         word.Count >= 3 &&
                                          WordDict.HasCore(lockBestCore, best.Lang) &&
-                                         !WordDict.Has(lockCurCore, cur.Lang) &&
-                                         !LanguageTables.PossibleWord(lockCurCore, cur.Lang);
+                                         !lockCurInAnyDict;
                 if (unambiguousForgot)
                 {
                     _autoLocked = false;
@@ -1633,246 +1637,27 @@ namespace OpenSwitcher.Core
                 }
             }
 
-            // Порог минимальной длины (S.MinWordLen, по умолчанию 3) + закрытый белый список 2-буквенных слов
-            if (!manual && !acceptedWord && word.Count < S.MinWordLen)
+            // Кулдаун после ручной правки (до оценки слова)
+            // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
+            if (!manual && unchecked(Environment.TickCount - _noFlipUntil) < 0)
             {
-                bool allowedEnd = ((resendVk == 0x20 || resendVk == 0x0D) && !resendShift) ||
-                                  (resendVk == 0xBC /* , */ || resendVk == 0xBE /* . */ || resendVk == 0xBA /* ; */ || resendVk == 0xDE /* ' */ ||
-                                   (resendShift && (resendVk == 0x31 /* ! */ || resendVk == 0x37 /* ? / & */ || resendVk == 0xBF /* ? */)));
-                string twoBestCore = LanguageTables.LettersOnly(best.Text);
-                if (!(word.Count == 2 && _wordStartClean && allowedEnd &&
-                      WordDict.IsAllowedTwoLetterAuto(cur.Text, twoBestCore, cur.Lang, best.Lang)))
-                {
-                    Log("convert skip: below MinWordLen ('" + cur.Text + "' -> '" + best.Text + "')");
-                    return false;
-                }
-            }
-
-            string curCoreLetters = LanguageTables.LettersOnly(cur.Text);
-            // РУ->EN защита любого реального/возможного русского слова
-            if (!manual && !acceptedWord && cur.Lang == 0 && best.Lang == 1 &&
-                (WordDict.Has(curCoreLetters, 0) || LanguageTables.PossibleWord(curCoreLetters, 0)))
-            {
-                Log("convert skip: cur is real ru word ('" + cur.Text + "' -> '" + best.Text + "')");
+                Log("convert skip: cool-down after manual fix");
                 return false;
             }
 
-            // РУ->EN авто-переворот коротких (<5 букв): ДО 3 букв — всегда нет
-            if (!manual && !acceptedWord && cur.Lang == 0 && best.Lang == 1 && word.Count < 5 &&
-                (word.Count < 3 || WordDict.Has(curCoreLetters, 0)))
+            // v1.3.1: все алгоритмические ворота — в чистой детерминированной Engine.EvaluateWord
+            // (одна функция для движка и тестов; паритет с Engine.evaluateWord в Engine.swift)
+            WordDecision decision = EvaluateWord(word, cur.Text, cur.Lang, cur.Score,
+                                                 best.Text, best.Lang, best.Score,
+                                                 resendVk, resendShift, _wordStartClean, manual,
+                                                 acceptedWord, S.MinWordLen, S.Sensitivity);
+            for (int ni = 0; ni < decision.Notes.Count; ni++) Log(decision.Notes[ni]);
+            if (!decision.Convert)
             {
-                Log("convert skip: ru->en short ('" + cur.Text + "' -> '" + best.Text + "')");
+                Log("convert skip: " + decision.Reason);
                 return false;
             }
-
-            // ГЛАВНОЕ ПРАВИЛО (как в Punto/Caramba): авто-переворот — только в СЛОВАРНОЕ
-            // слово, чистое от знаков. Это убивает все классы мусора, где скоринг редких
-            // биграмм делал правильное русское слово «хуже» английского набора:
-            // 'сверху'->'cdth[e', 'дубках'->'le,rf[', 'нажимал'->'yf;bvfk', 'ще'->'ot'.
-            // Исключения: ручной путь (Break/Ctrl+Space) и выученные пары (accepted) —
-            // их юзер подтвердил руками.
-            // Кулдаун после ручной правки — первым делом (до рендера раскладок)
-            string fuzzyNeighbor = null; int fuzzyDist = 2; // умный режим: цель ≈ словарное слово на дистанции 1-2 (C# 5: без туплов)
-            if (!manual && !acceptedWord)
-            {
-                if (unchecked(Environment.TickCount - _noFlipUntil) < 0)
-                {
-                    Log("convert skip: cool-down after manual fix");
-                    return false;
-                }
-                // хвостовая клавиша-«двойник» (б/ю/ж/э в конце слова): пробуем трактовать её
-                // как ЗНАК — «ghbdtn,» должно стать «привет,», а не «приветб» (Caramba:
-                // окончание «етб» — невозможность). Если прочтение со знаком валиднее
-                // (словарь/морфология по буквенной части) — целимся в него
-                if (word.Count > 1 && IsPunctTwinVk(word[word.Count - 1].Vk) && best.Text.Length > 1)
-                {
-                    char pc = PunctCharOfVk(word[word.Count - 1].Vk);
-                    if (pc != '\0')
-                    {
-                        string alt = best.Text.Substring(0, best.Text.Length - 1) + pc;
-                        string altCore = LanguageTables.LettersOnly(alt);
-                        string baseCore = LanguageTables.LettersOnly(best.Text);
-                        bool altValid = WordDict.Has(altCore, best.Lang) ||
-                            (altCore.Length >= 3 && LanguageTables.PossibleWord(altCore, best.Lang));
-                        bool baseValid = WordDict.Has(baseCore, best.Lang) ||
-                            (baseCore.Length >= 3 && LanguageTables.PossibleWord(baseCore, best.Lang));
-                        // словарное слово+знак сильнее несловарного «возможного» с лишней буквой:
-                        // 'nt,z.' -> «тебя.», а не «тебяю» (бой 02.10 19:08:53 — «тебяю» проходило
-                        // как possible-word, и правило хвоста молчало)
-                        bool altDict = WordDict.Has(altCore, best.Lang), baseDict = WordDict.Has(baseCore, best.Lang);
-                        if (altValid && (!baseValid || (altDict && !baseDict))) best.Text = alt;
-                    }
-                }
-                string core = LanguageTables.LettersOnly(best.Text);
-                // цель: словарное слово ИЛИ «возможное» слово языка от 3 букв (все пары
-                // букв встречаются в языковой модели) — покрывает формы, не вошедшие в
-                // словарь ('нажимал', 'изучи'); 2-буквенные цели — только словарь
-                if (!WordDict.Has(core, best.Lang) &&
-                    (core.Length < 3 || !LanguageTables.PossibleWord(core, best.Lang)))
-                {
-                    // УМНЫЙ РЕЖИМ (решение владельца 01.11, порт mac 469df98): цель —
-                    // словарное слово с ОДНОЙ опечаткой (замена одной буквы:
-                    // 'смоьри' ≈ 'смотри'), набранное — глубокий мусор своего языка
-                    // (∉ словарь И не possible-word: опечатка своего языка 'hellp' —
-                    // possible-word и НЕ трогается). Переворот всё равно, буквы как
-                    // набраны (опечатку правит юзер); запас скора 1x вместо 2x ниже.
-                    // Порог 4 буквы, только замена — минимизация ложных срабатываний
-                    string fuzzyCurCore = LanguageTables.LettersOnly(cur.Text);
-                    if (core.Length >= 4 && !WordDict.Has(fuzzyCurCore, cur.Lang) &&
-                        !(fuzzyCurCore.Length >= 3 && LanguageTables.PossibleWord(fuzzyCurCore, cur.Lang)))
-                    {
-                        fuzzyNeighbor = WordDict.DictNeighbor(core, best.Lang, 2, out fuzzyDist);
-                    }
-                    if (fuzzyNeighbor == null)
-                    {
-                        Log("convert skip: target-not-in-dict ('" + cur.Text + "' -> '" + best.Text + "')");
-                        return false;
-                    }
-                    Log("convert: fuzzy-target ('" + best.Text + "' ~= '" + fuzzyNeighbor + "' dist" + fuzzyDist + ")");
-                }
-                // ВНИМАНИЕ: «набранное — возможное русское слово» здесь проверять НЕЛЬЗЯ —
-                // wrong-layout набор ('руддщ', 'ghbdtn') тоже состоит из валидных русских
-                // пар, этим guard'ом убивается ядро программы (ghbdtn->привет).
-                // Дискриминатор правильного текста — мусорность ЧУЖОГО прочтения (ворота выше)
-            }
-
-            // форма цели (§5.11): только буквы ИЛИ буквы + ОДИН знак в конце ('привет,').
-            // Знак ВНУТРИ ('et,e' из русского слова с «б») — мусор всегда, и для выученных пар:
-            // старая проверка вычитала длину букв и пропускала знак в середине (бой 02.10 19:08:52)
-            if (!manual && !TargetShapeOk(best.Text))
-            {
-                Log("convert skip: target-not-letters ('" + cur.Text + "' -> '" + best.Text + "')");
-                return false;
-            }
-
-            bool pass = LanguageTables.ShouldConvert(cur.Text, cur.Lang, cur.Score,
-                                              best.Text, best.Lang, best.Score, S.Sensitivity);
-            // выученная пара (accepted) пробивает скоринг, но только если цель —
-            // чистые буквы (пара со знаком внутри не восстанавливается)
-            if (!pass && acceptedWord && best.Text == LanguageTables.LettersOnly(best.Text))
-                pass = true;
-
-            string curCore = LanguageTables.LettersOnly(cur.Text);
-            string bestCore = LanguageTables.LettersOnly(best.Text);
-
-            // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
-            // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
-            if (!manual && cur.Lang == 1 && IsAllCapsAcronym(word))
-            {
-                string cLowEn = curCore.ToLowerInvariant();
-                bool hasEnVowel = false;
-                for (int i = 0; i < cLowEn.Length; i++)
-                {
-                    char c = cLowEn[i];
-                    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') { hasEnVowel = true; break; }
-                }
-                bool isRuCapsWord = word.Count >= 3 && best.Lang == 0 && !hasEnVowel &&
-                    fuzzyNeighbor == null && !WordDict.Has(curCore, 1) && WordDict.HasCore(bestCore, 0);
-                if (!isRuCapsWord)
-                {
-                    Log("convert skip: all-caps acronym ('" + cur.Text + "')");
-                    return false;
-                }
-                Log("convert: ru all-caps word ('" + cur.Text + "' -> '" + best.Text + "')");
-            }
-
-            if (!manual && !acceptedWord && cur.Lang == 1 && IsDomainOrFileName(cur.Text))
-            {
-                Log("convert skip: domain/filename ('" + cur.Text + "')");
-                return false;
-            }
-
-            // P0-2: Защита английских слов со знаками препинания ("here.", "it.", "her,", "keys.", "vs."):
-            // если набранное английское ядро — валидное слово в словаре, не переключаем на русский
-            if (!manual && !acceptedWord && cur.Lang == 1 && best.Lang == 0 && WordDict.Has(curCore, 1))
-            {
-                Log("convert skip: en-word with punctuation ('" + cur.Text + "' -> '" + best.Text + "')");
-                return false;
-            }
-
-            if (!manual && !acceptedWord && cur.Lang == 1 && cur.Text.IndexOf('-') >= 0)
-            {
-                string[] parts = cur.Text.Split('-');
-                if (parts.Length >= 2)
-                {
-                    bool allEnWords = true;
-                    for (int i = 0; i < parts.Length; i++)
-                    {
-                        if (!WordDict.Has(parts[i], 1)) { allEnWords = false; break; }
-                    }
-                    if (allEnWords)
-                    {
-                        Log("convert skip: en compound word ('" + cur.Text + "')");
-                        return false;
-                    }
-                }
-            }
-
-            // Частотный пол цели (EN -0.05 / RU -0.55) режет и настоящие слова с редкими
-            // биграммами ('что' ниже пола: пары 'чт' нет в таблице). Если цель — словарное
-            // слово, а набранное — нет, скорингу верить нельзя: словарь перевешивает
-            // (selftest давно ожидал это правило — в движке его не было).
-            // Для целей с хвостовым знаком-двойником («привет,») словарь проверяем
-            // по буквенной части
-            // dict-over-score разрешён ТОЛЬКО для чистого основного словаря (HasCore),
-            // чтобы шум из 350k субтитров (Huge) не пробивал скоринг в одиночку
-            if (!pass && !acceptedWord && WordDict.HasCore(bestCore, best.Lang) &&
-                !WordDict.Has(curCore, cur.Lang))
-            {
-                pass = true;
-                Log("convert: dict-over-score ('" + cur.Text + "' -> '" + best.Text + "')");
-            }
-
-            // ЗНАК-ДВОЙНИК ВНУТРИ НАБРАННОГО ('buhf.cm': '.' — это «ю» в RU): в
-            // настоящем английском точка/запятая/апостроф внутри «слова» почти
-            // невозможна — это русский текст с б/ю/ж/э, набранный в EN-раскладке
-            // (Caramba: «невозможность знака»). Цель чисто буквенная и возможная
-            // по корпусу → конвертим без словаря и без запаса скора.
-            // НО НЕ если буквенное ядро (без двойников) — настоящее EN-слово:
-            // 'twitter,' — это слово+запятая, а не русский текст с «б» на конце
-            // (бой 27.09 23:25: 'twitter,'->'ецшееукб')
-            bool punctSignal = !acceptedWord && cur.Lang == 1 && best.Lang == 0 &&
-                               ContainsPunctTwinChar(cur.Text) &&
-                               best.Text == bestCore &&
-                               LanguageTables.PossibleWord(bestCore, 0) &&
-                               !WordDict.Has(curCore, 1) &&
-                               bestCore.Length >= 5;
-            if (!pass && punctSignal)
-            {
-                pass = true;
-                Log("convert: punct-twin signal ('" + cur.Text + "' -> '" + best.Text + "')");
-            }
-
-            // цель не словарная (только «возможная» по биграммам): авто-переворот
-            // требует ДВОЙНОГО запаса скора — иначе опечатка юзера конвертится
-            // в ближайший мусор ('lfdfqw' -> «давайц» при пропущенной «те»).
-            // Словарные цели — обычный порог, выученные — без порога
-            if (pass && !acceptedWord &&
-                !WordDict.Has(bestCore, best.Lang))
-            {
-                // словарная цель — обычный порог; умный режим: dist1 — 1x (сильный
-                // сигнал), dist2/нет — 2x (полный запас несловарной цели)
-                double need = (fuzzyDist == 1 ? 1 : 2) * LanguageTables.BaseMargin / Math.Max(0.3, S.Sensitivity);
-                if (best.Score - cur.Score < need)
-                {
-                    Log("convert skip: non-dict margin ('" + cur.Text + "' -> '" + best.Text + "')");
-                    return false;
-                }
-            }
-
-            // последнее предохранительное: набранное — частое слово, цель — нет:
-            // не трогаем (выученные пары не проверяем — юзер настоял)
-            if (pass && !acceptedWord && WordDict.Has(curCore, cur.Lang) &&
-                !WordDict.Has(bestCore, best.Lang))
-            {
-                Log("convert skip: cur-in-dict, target-not ('" + cur.Text + "' -> '" + best.Text + "')");
-                return false;
-            }
-            if (!pass)
-            {
-                Log("convert skip: score ('" + cur.Text + "' -> '" + best.Text + "')");
-                return false;
-            }
+            best.Text = decision.BestText;
 
             // юзер мог держать Shift/Ctrl (хоткей же с модификатором) — инжекция
             // с зажатыми модификаторами даёт Ctrl+Shift+C и управляющие символы
@@ -1914,7 +1699,6 @@ namespace OpenSwitcher.Core
             _lastConvertInfo = "'" + (retroFrom != null ? retroFrom + " " : "") + cur.Text + "' -> '" + retroText + best.Text + "'";
             _lastConvertTick = Environment.TickCount;
             _lastWord = word;
-            _lastWordSepVk = 0;
             Suppress(200);
             TextConverter.SendBackspaces(word.Count + (retroFrom != null ? retroFrom.Length + 1 : 0));
             TextConverter.SendUnicode(retroText + best.Text);
@@ -1933,6 +1717,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_fgHwnd, best.Hkl);
                 ExpectLayout(best.Hkl);
+                VerifySwitch(_fgHwnd, best.Hkl);
+                _gapActive = true; _gapHkl = best.Hkl; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
 
             bool injOk = TextConverter.LastSendInputRequested == 0 || TextConverter.LastSendInputResult > 0;
@@ -1940,7 +1728,6 @@ namespace OpenSwitcher.Core
             _undoPending = resendVk != 0x0D && injOk;
             _undoFromAuto = !manual;
             _autoRejectEligible = !manual && _undoPending;
-            _undoErasedByBs = 0;
             _undoText = cur.Text;
             _undoLen = best.Text.Length + sentSep.Length;
             _undoPrefix = retroFrom != null ? retroFrom + " " : "";
@@ -1960,13 +1747,392 @@ namespace OpenSwitcher.Core
             return true;
         }
 
-        /// <summary>Цель авто-замены по форме: только буквы, либо буквы + ровно один знак В КОНЦЕ, либо валидные дефисные слова (P1-3).</summary>
+        // ------------------------------------------------------------------ v1.3.1: чистое ядро решения
+        // ВНИМАНИЕ: строгий C# 5 (csc .NET 4.0) — без кортежей, out var, ?., $"" и expression-bodied членов.
+
+        /// <summary>Решение по слову, принятое чистой функцией EvaluateWord (без побочных эффектов).</summary>
+        public sealed class WordDecision
+        {
+            /// <summary>Конвертировать ли слово.</summary>
+            public bool Convert;
+            /// <summary>Причина отказа (для лога «convert skip: …») или CONVERT.</summary>
+            public string Reason = "";
+            /// <summary>Итоговый текст цели (с учётом хвоста-двойника / многоточия).</summary>
+            public string BestText = "";
+            /// <summary>Словарный сосед цели (умный режим), если цель несловарная; иначе null.</summary>
+            public string FuzzyNeighbor;
+            /// <summary>Дистанция соседа (1 или 2); 2 — если соседа нет.</summary>
+            public int FuzzyDist = 2;
+            /// <summary>Промежуточные пометки для лога (dict-over-score, fuzzy-target, …).</summary>
+            public List<string> Notes = new List<string>();
+        }
+
+        /// <summary>Хвосты английских сокращений с апострофом (don't, it's, you're, we'll).</summary>
+        private static readonly string[] EnContractionTails = new[] { "'s", "'t", "'m", "'d", "'re", "'ve", "'ll" };
+
+        /// <summary>Продуктивные окончания русских словоформ на «-ю» (играю, знаю, делаю, стою, люблю).</summary>
+        private static readonly string[] RuYuEndings = new[] { "аю", "яю", "ею", "ию", "ою", "ую", "ью", "лю", "рю", "ню" };
+
+        /// <summary>Закрытый список реальных TLD и файловых расширений (v1.3.1, KNOWN_EXTS).
+        /// Всё, что не в списке ('c.lf' = «сюда», 'k.lb' = «люди»), — НЕ домен и НЕ файл.</summary>
+        private static readonly HashSet<string> KnownExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            // TLD
+            "com", "org", "net", "edu", "gov", "io", "ai", "dev", "app", "co", "me", "ru", "su", "by", "kz", "ua",
+            "uk", "de", "fr", "nl", "eu", "us", "ca", "au", "jp", "cn", "in", "br", "it", "es", "pl", "cz", "ch", "se",
+            "no", "fi", "dk", "be", "at", "il", "tr", "kr", "tw", "hk", "sg", "nz", "xyz", "top", "pro", "info", "biz",
+            "tech", "cloud", "online", "site", "store", "blog", "gg", "tv", "cc", "ly", "gl", "to", "fm", "sh", "rs",
+            // расширения файлов
+            "py", "js", "ts", "jsx", "tsx", "cs", "swift", "go", "rb", "php", "java", "kt", "kts", "c", "h", "cpp",
+            "hpp", "m", "mm", "sql", "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "less",
+            "md", "txt", "log", "ini", "cfg", "conf", "env", "lock", "plist", "sln", "csproj", "xcodeproj", "gradle",
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "zip", "tar", "gz", "tgz", "7z", "rar",
+            "dmg", "pkg", "exe", "dll", "so", "dylib", "apk", "ipa", "deb", "rpm", "iso", "img", "bin",
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns", "mp3", "wav", "ogg", "flac", "mp4", "mov", "mkv",
+            "avi", "webm", "ttf", "otf", "woff", "woff2", "pem", "crt", "key", "pub", "cer", "p12", "pfx", "bak", "tmp"
+        };
+
+        /// <summary>Правдоподобная английская «поверхность» набранного: чистые буквы, EN-сокращение с апострофом
+        /// при чисто буквенной основе (don't, it's) или знаки ,.;'? СТРОГО в хвосте (here., her,).
+        /// Знак-двойник в начале/середине (',elm', 'to`', 'c.lf') — это русский текст, не EN-слово.</summary>
+        public static bool IsPlausibleEnSurface(string curText, string curCore)
+        {
+            if (curText == null || curCore == null) return false;
+            if (curText == curCore) return true;
+            string low = curText.ToLowerInvariant();
+            for (int i = 0; i < EnContractionTails.Length; i++)
+            {
+                string tail = EnContractionTails[i];
+                if (!low.EndsWith(tail, StringComparison.Ordinal)) continue;
+                string stem = curText.Substring(0, curText.Length - tail.Length);
+                if (stem.Length > 0 && LanguageTables.LettersOnly(stem) == stem) return true;
+            }
+            if (curCore.Length > 0 && curText.Length > curCore.Length && curText.StartsWith(curCore, StringComparison.Ordinal))
+            {
+                for (int i = curCore.Length; i < curText.Length; i++)
+                {
+                    if (",.;'?".IndexOf(curText[i]) < 0) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Явная защита EN-сокращений (don't, it's, can't, let's): основа или ядро — в словаре EN.</summary>
+        private static bool IsProtectedEnContraction(string curText, string curCore)
+        {
+            if (string.IsNullOrEmpty(curText)) return false;
+            string low = curText.ToLowerInvariant();
+            bool hasTail = false;
+            for (int i = 0; i < EnContractionTails.Length; i++)
+            {
+                if (low.EndsWith(EnContractionTails[i], StringComparison.Ordinal)) { hasTail = true; break; }
+            }
+            if (!hasTail) return false;
+            int ap = curText.LastIndexOf('\'');
+            if (ap <= 0) return false;
+            string stem = curText.Substring(0, ap);
+            if (LanguageTables.LettersOnly(stem) != stem) return false;
+            return WordDict.Has(stem, 1) || WordDict.Has(curCore, 1);
+        }
+
+        private static bool HasProductiveRuYuEnding(string core)
+        {
+            if (string.IsNullOrEmpty(core)) return false;
+            string low = core.ToLowerInvariant();
+            for (int i = 0; i < RuYuEndings.Length; i++)
+            {
+                if (low.EndsWith(RuYuEndings[i], StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Разрешённый разделитель после 2-буквенного слова: пробел/Enter, '!', '?', голый '/'
+        /// (= русская '.': 'lf/' -> «да.»), ')' и '"'.</summary>
+        private static bool TwoLetterAllowedEnd(int resendVk, bool resendShift)
+        {
+            if ((resendVk == 0x20 || resendVk == 0x0D) && !resendShift) return true;
+            if (resendVk == 0) return false;
+            if (resendVk == 0xBF && !resendShift) return true;          // '/' = русская '.'
+            if (resendShift && resendVk == 0x30) return true;           // Shift+0 = ')'
+            return resendVk == 0xBC /* , */ || resendVk == 0xBE /* . */ || resendVk == 0xBA /* ; */ ||
+                   resendVk == 0xDE /* ' (Shift = ") */ ||
+                   (resendShift && (resendVk == 0x31 /* ! */ || resendVk == 0x37 /* ? / & */ || resendVk == 0xBF /* ? */));
+        }
+
+        /// <summary>Хвост-двойник и многоточие (v1.3.1, общий для авто- и ручного флипа):
+        /// EN -> RU '..'/'...': 'ghbdtn...' -> «привет...», если основа словарная/возможная;
+        /// EN -> RU одиночные ', ; '' (б/ж/э): знак, если основа с буквой НЕсловарная ('crkjybhjdfk,' -> «склонировал,»);
+        /// EN -> RU одиночная '.' (ю): «ю» остаётся только у словарных форм или продуктивных окончаний (-аю, -ую…);
+        /// RU -> EN хвост бюжэ: знак ,.;' если altCore в словаре EN, а основа — нет.</summary>
+        public static string ApplyPunctTail(List<KeyRec> word, string curText, int curLang, string bestText, int bestLang)
+        {
+            if (word == null || string.IsNullOrEmpty(curText) || string.IsNullOrEmpty(bestText)) return bestText;
+            if (curLang == 1 && bestLang == 0 && curText.EndsWith("..", StringComparison.Ordinal))
+            {
+                int dots = curText.EndsWith("...", StringComparison.Ordinal) ? 3 : 2;
+                if (bestText.Length <= dots) return bestText;
+                string stem = bestText.Substring(0, bestText.Length - dots);
+                string stemCore = LanguageTables.LettersOnly(stem);
+                if (WordDict.Has(stemCore, 0) || (stemCore.Length >= 3 && LanguageTables.PossibleWord(stemCore, 0)))
+                    return stem + new string('.', dots);
+                return bestText;
+            }
+            if (word.Count <= 1 || bestText.Length <= 1 || !IsPunctTwinVk(word[word.Count - 1].Vk)) return bestText;
+            char pc = PunctCharOfVk(word[word.Count - 1].Vk);
+            if (pc == '\0') return bestText;
+            string alt = bestText.Substring(0, bestText.Length - 1) + pc;
+            string altCore = LanguageTables.LettersOnly(alt);
+            string baseCore = LanguageTables.LettersOnly(bestText);
+            if (curLang == 1 && bestLang == 0)
+            {
+                bool altDict = WordDict.Has(altCore, 0), baseDict = WordDict.Has(baseCore, 0);
+                bool altValid = altDict || (altCore.Length >= 3 && LanguageTables.PossibleWord(altCore, 0));
+                bool baseValid;
+                if (pc == '.')
+                    baseValid = baseDict || (baseCore.Length >= 3 && LanguageTables.PossibleWord(baseCore, 0) &&
+                                             HasProductiveRuYuEnding(baseCore));
+                else
+                    baseValid = baseDict; // несловарные русские формы не оканчиваются на б/ж/э
+                if (altValid && (!baseValid || (altDict && !baseDict))) return alt;
+                return bestText;
+            }
+            if (curLang == 0 && bestLang == 1)
+            {
+                if (WordDict.Has(altCore, 1) && !WordDict.Has(baseCore, 1)) return alt;
+                return bestText;
+            }
+            return bestText;
+        }
+
+        /// <summary>Чистая детерминированная оценка слова (v1.3.1): все ворота детектора без побочных эффектов.
+        /// Вызывается из TryConvertWord; кулдаун, лок, learned-списки и инжекция остаются снаружи.</summary>
+        public static WordDecision EvaluateWord(List<KeyRec> word, string curText, int curLang, double curScore,
+                                                string inBestText, int bestLang, double bestScore,
+                                                int resendVk, bool resendShift, bool wordStartClean,
+                                                bool manual, bool acceptedWord, int minWordLen, double sensitivity)
+        {
+            WordDecision d = new WordDecision();
+            d.BestText = inBestText;
+            bool gated = !manual && !acceptedWord;
+            int wordCount = word == null ? 0 : word.Count;
+
+            // Порог минимальной длины + закрытый белый список частых 2-буквенных слов
+            if (gated && wordCount < minWordLen)
+            {
+                string bestCore0 = LanguageTables.LettersOnly(inBestText);
+                if (!(wordCount == 2 && wordStartClean && TwoLetterAllowedEnd(resendVk, resendShift) &&
+                      WordDict.IsAllowedTwoLetterAuto(curText, bestCore0, curLang, bestLang)))
+                {
+                    d.Reason = "below MinWordLen ('" + curText + "' -> '" + inBestText + "')";
+                    return d;
+                }
+            }
+
+            string curCore = LanguageTables.LettersOnly(curText);
+
+            // EN-сокращения с апострофом ('don't', 'it's', 'can't', 'let's')
+            if (gated && curLang == 1 && IsProtectedEnContraction(curText, curCore))
+            {
+                d.Reason = "en-contraction ('" + curText + "')";
+                return d;
+            }
+
+            // РУ -> EN авто-переворот коротких (<5 букв): ДО 3 букв — всегда нет
+            if (gated && curLang == 0 && bestLang == 1 && wordCount < 5 &&
+                (wordCount < 3 || WordDict.Has(curCore, 0)))
+            {
+                d.Reason = "ru->en short ('" + curText + "' -> '" + inBestText + "')";
+                return d;
+            }
+
+            // РУ -> EN: защищаем ТОЛЬКО реальные слова словаря (Запрет №3: никакого PossibleWord набранного)
+            if (gated && curLang == 0 && bestLang == 1 && WordDict.Has(curCore, 0))
+            {
+                d.Reason = "cur is real ru word ('" + curText + "' -> '" + inBestText + "')";
+                return d;
+            }
+
+            // Поверхность набранного и членство в словарях (одни и те же флаги во всех воротах ниже)
+            bool curSurfaceOk;
+            if (curLang == 1)
+                curSurfaceOk = IsPlausibleEnSurface(curText, curCore);
+            else
+                curSurfaceOk = curText == curCore ||
+                               (curText.StartsWith(curCore, StringComparison.Ordinal) && curText.Length == curCore.Length + 1);
+            bool curInCore = curSurfaceOk && WordDict.HasCore(curCore, curLang);
+            bool curInAnyDict = curSurfaceOk && WordDict.Has(curCore, curLang);
+
+            if (gated)
+            {
+                d.BestText = ApplyPunctTail(word, curText, curLang, inBestText, bestLang);
+                string core = LanguageTables.LettersOnly(d.BestText);
+                // Цель: словарь; несловарная «возможная» форма — ТОЛЬКО для русской цели (морфология).
+                // Для английской цели — словарь или словарный сосед (иначе 'мышку' -> 'vsire').
+                bool targetValid = WordDict.Has(core, bestLang) ||
+                                   (bestLang == 0 && core.Length >= 3 && LanguageTables.PossibleWord(core, 0));
+                if (!targetValid)
+                {
+                    if (core.Length >= 4 && !curInAnyDict &&
+                        !(curSurfaceOk && curCore.Length >= 3 && LanguageTables.PossibleWord(curCore, curLang)))
+                    {
+                        int dist;
+                        d.FuzzyNeighbor = WordDict.DictNeighbor(core, bestLang, 2, out dist);
+                        if (d.FuzzyNeighbor != null) d.FuzzyDist = dist;
+                    }
+                    if (d.FuzzyNeighbor == null)
+                    {
+                        d.Reason = "target-not-in-dict ('" + curText + "' -> '" + d.BestText + "')";
+                        return d;
+                    }
+                    d.Notes.Add("convert: fuzzy-target ('" + d.BestText + "' ~= '" + d.FuzzyNeighbor + "' dist" + d.FuzzyDist + ")");
+                }
+            }
+
+            string bestText = d.BestText;
+            // форма цели (§5.11): только буквы, буквы + ОДИН знак в конце или многоточие
+            if (!manual && !TargetShapeOk(bestText))
+            {
+                d.Reason = "target-not-letters ('" + curText + "' -> '" + bestText + "')";
+                return d;
+            }
+
+            string bestCore = LanguageTables.LettersOnly(bestText);
+            double bestScoreEff = bestText == inBestText ? bestScore : LanguageTables.Score(bestCore, bestLang);
+
+            bool pass = LanguageTables.ShouldConvert(curText, curLang, curScore,
+                                                     bestCore, bestLang, bestScoreEff, sensitivity);
+            // выученная пара (accepted) пробивает скоринг, но только если цель — чистые буквы
+            if (!pass && acceptedWord && bestText == bestCore) pass = true;
+
+            // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
+            // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
+            if (!manual && curLang == 1 && IsAllCapsAcronym(word))
+            {
+                string cLowEn = curCore.ToLowerInvariant();
+                bool hasEnVowel = false;
+                for (int i = 0; i < cLowEn.Length; i++)
+                {
+                    char c = cLowEn[i];
+                    if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') { hasEnVowel = true; break; }
+                }
+                bool isRuCapsWord = wordCount >= 3 && bestLang == 0 && !hasEnVowel &&
+                    d.FuzzyNeighbor == null && !curInAnyDict && WordDict.HasCore(bestCore, 0);
+                if (!isRuCapsWord)
+                {
+                    d.Reason = "all-caps acronym ('" + curText + "')";
+                    return d;
+                }
+                d.Notes.Add("convert: ru all-caps word ('" + curText + "' -> '" + bestText + "')");
+            }
+
+            // v1.3.1: домены/файлы защищены и для выученных слов (accepted.txt не обходит эти ворота)
+            if (!manual && curLang == 1 && IsDomainOrFileName(curText, bestCore))
+            {
+                d.Reason = "domain/filename ('" + curText + "')";
+                return d;
+            }
+
+            // Защита EN-слов: ядро EN — всегда ('here.', 'her,', 'herb'); Huge EN — только если
+            // цель НЕ из ядра RU ('cerf' -> «сука», ',elm' -> «будь» конвертируются)
+            if (gated && curLang == 1 && bestLang == 0)
+            {
+                if (curInCore)
+                {
+                    d.Reason = "en-word protected ('" + curText + "' -> '" + bestText + "')";
+                    return d;
+                }
+                if (curInAnyDict && !WordDict.HasCore(bestCore, 0))
+                {
+                    d.Reason = "en-word protected (huge) ('" + curText + "' -> '" + bestText + "')";
+                    return d;
+                }
+            }
+
+            if (gated && curLang == 1 && curText.IndexOf('-') >= 0)
+            {
+                string[] parts = curText.Split('-');
+                if (parts.Length >= 2)
+                {
+                    bool allEnWords = true;
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        if (!WordDict.Has(parts[i], 1)) { allEnWords = false; break; }
+                    }
+                    if (allEnWords)
+                    {
+                        d.Reason = "en compound word ('" + curText + "')";
+                        return d;
+                    }
+                }
+            }
+
+            // dict-over-score: цель из ядра словаря против набранного вне ядра
+            if (!pass && !acceptedWord && WordDict.HasCore(bestCore, bestLang) && !curInCore)
+            {
+                pass = true;
+                d.Notes.Add("convert: dict-over-score ('" + curText + "' -> '" + bestText + "')");
+            }
+
+            // Huge dict-over-score (350k WordDataHuge): цель от 4 букв в словаре, набранное — ни в одном
+            // словаре, у цели есть гласная и разумный скор по чистому ядру ('сфддифсл' -> 'callback')
+            if (!pass && !acceptedWord && bestCore.Length >= 4 && WordDict.Has(bestCore, bestLang) && !curInAnyDict &&
+                LanguageTables.HasVowel(bestCore, bestLang) && bestScoreEff >= -0.75 && bestScoreEff >= curScore - 0.15)
+            {
+                pass = true;
+                d.Notes.Add("convert: huge dict-over-score ('" + curText + "' -> '" + bestText + "')");
+            }
+
+            // ЗНАК-ДВОЙНИК ВНУТРИ НАБРАННОГО ('buhf.cm': '.' — это «ю» в RU)
+            if (!pass && !acceptedWord && curLang == 1 && bestLang == 0 &&
+                ContainsPunctTwinChar(curText) &&
+                bestText == bestCore &&
+                LanguageTables.PossibleWord(bestCore, 0) &&
+                !curInAnyDict &&
+                bestCore.Length >= 5)
+            {
+                pass = true;
+                d.Notes.Add("convert: punct-twin signal ('" + curText + "' -> '" + bestText + "')");
+            }
+
+            // цель не словарная: двойной запас скора (dist1 умного режима — одинарный)
+            if (pass && !acceptedWord && !WordDict.Has(bestCore, bestLang))
+            {
+                double need = (d.FuzzyDist == 1 ? 1 : 2) * LanguageTables.BaseMargin / Math.Max(0.3, sensitivity);
+                if (bestScoreEff - curScore < need)
+                {
+                    d.Reason = "non-dict margin ('" + curText + "' -> '" + bestText + "')";
+                    return d;
+                }
+            }
+
+            // набранное — словарное слово (с правдоподобной поверхностью), цель — нет: не трогаем
+            if (pass && !acceptedWord && curInAnyDict && !WordDict.Has(bestCore, bestLang))
+            {
+                d.Reason = "cur-in-dict, target-not ('" + curText + "' -> '" + bestText + "')";
+                return d;
+            }
+            if (!pass)
+            {
+                d.Reason = "score ('" + curText + "' -> '" + bestText + "')";
+                return d;
+            }
+            d.Convert = true;
+            d.Reason = "CONVERT";
+            return d;
+        }
+
+        /// <summary>Цель авто-замены по форме: только буквы, буквы + ровно один знак В КОНЦЕ, многоточие '..'/'...'
+        /// (v1.3.1) либо валидные дефисные слова (P1-3).</summary>
         public static bool TargetShapeOk(string t)
         {
             if (string.IsNullOrEmpty(t)) return false;
             string core = LanguageTables.LettersOnly(t);
             if (core.Length == 0) return false;
             if (t == core || (t.Length == core.Length + 1 && t.StartsWith(core, StringComparison.Ordinal)))
+                return true;
+            // Многоточие после слова: «привет..», «привет...» (v1.3.1)
+            if (t == core + ".." || t == core + "...")
                 return true;
 
             // Разрешаем дефисные слова: "какой-то", "из-за", "кто-нибудь" (P1-3)
@@ -1993,6 +2159,14 @@ namespace OpenSwitcher.Core
 
         public static bool IsDomainOrFileName(string text)
         {
+            return IsDomainOrFileName(text, null);
+        }
+
+        /// <summary>Домен или имя файла: хвост после последней точки — из закрытого списка KnownExts.
+        /// Однобуквенные Си-расширения (.c, .h, .m) — файл ТОЛЬКО если bestCore не из ядра
+        /// русского словаря ('main.c' — файл, 'gk.c' = «плюс» — слово).</summary>
+        public static bool IsDomainOrFileName(string text, string bestCore)
+        {
             if (string.IsNullOrEmpty(text) || text.IndexOf('.') < 0) return false;
             string[] parts = text.Split('.');
             if (parts.Length < 2) return false;
@@ -2002,12 +2176,8 @@ namespace OpenSwitcher.Core
                 if (string.IsNullOrEmpty(p)) return false;
                 if (i == parts.Length - 1)
                 {
-                    if (p.Length < 1 || p.Length > 6) return false;
-                    for (int j = 0; j < p.Length; j++)
-                    {
-                        char c = p[j];
-                        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
-                    }
+                    if (!KnownExts.Contains(p)) return false;
+                    if (p.Length == 1 && !string.IsNullOrEmpty(bestCore) && WordDict.HasCore(bestCore, 0)) return false;
                 }
                 else
                 {
@@ -2020,6 +2190,137 @@ namespace OpenSwitcher.Core
                 }
             }
             return true;
+        }
+
+        // ------------------------------------------------------------------ v1.3.1: санитизация accepted.txt
+        // ВНИМАНИЕ: строгий C# 5 (csc .NET 4.0).
+
+        /// <summary>Клавиши слова, набранного в ru/en раскладке по статическим картам ЙЦУКЕН/QWERTY
+        /// (Shift — у заглавных букв и Shift-знаков :&lt;&gt;"{}~). Пустой список — символ вне карт.</summary>
+        public static List<KeyRec> KeysOfText(string text, bool fromRu)
+        {
+            var keys = new List<KeyRec>();
+            if (string.IsNullOrEmpty(text)) return keys;
+            string upper = fromRu ? CharMaps.RuUpper : CharMaps.EnUpper;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                int vk = CharMaps.VkOfChar(ch, fromRu);
+                if (vk == 0) return new List<KeyRec>();
+                keys.Add(new KeyRec(vk, upper.IndexOf(ch) >= 0, false));
+            }
+            return keys;
+        }
+
+        /// <summary>Оставить ли запись accepted.txt (миграция DefaultsV 10). Запись живёт, ТОЛЬКО если она:
+        /// 2…24 чистых буквы одного языка; не словарное слово своего языка; цель проходит TargetShapeOk;
+        /// для RU-набора — canLearnAccepted (не PossibleWord RU и цель из ядра EN); и штатный
+        /// EvaluateWord её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).</summary>
+        public static bool ShouldKeepAcceptedEntry(string raw)
+        {
+            return ShouldKeepAcceptedEntry(raw, 3, 1.0);
+        }
+
+        /// <summary>ShouldKeepAcceptedEntry с фактическими MinWordLen/Sensitivity пользователя.</summary>
+        public static bool ShouldKeepAcceptedEntry(string raw, int minWordLen, double sensitivity)
+        {
+            string w = (raw ?? "").Trim().ToLowerInvariant();
+            if (w.Length < 2 || w.Length > 24) return false;
+            if (w != LanguageTables.LettersOnly(w)) return false;
+            int curLang = LanguageTables.LangOf(w);
+            if (curLang < 0 || WordDict.Has(w, curLang)) return false;
+            int bestLang = curLang == 1 ? 0 : 1;
+            string bestText = CharMaps.MapText(w, curLang == 1);
+            if (!TargetShapeOk(bestText)) return false;
+            string bestCore = LanguageTables.LettersOnly(bestText);
+            if (LanguageTables.LangOf(bestCore) != bestLang) return false;
+            if (curLang == 0 && (LanguageTables.PossibleWord(w, 0) || !WordDict.HasCore(bestCore, 1))) return false;
+            List<KeyRec> keys = KeysOfText(w, curLang == 0);
+            if (keys.Count != w.Length) return false;
+            WordDecision d = EvaluateWord(keys, w, curLang, LanguageTables.Score(w, curLang),
+                                          bestText, bestLang, LanguageTables.Score(bestCore, bestLang),
+                                          0x20, false, true, false, false, minWordLen, sensitivity);
+            return !d.Convert;
+        }
+
+        /// <summary>Чистая фильтрация строк accepted.txt (без диска): Trim + ToLowerInvariant,
+        /// ShouldKeepAcceptedEntry, дедупликация с сохранением порядка.</summary>
+        public static List<string> SanitizeAcceptedLines(IEnumerable<string> lines)
+        {
+            return SanitizeAcceptedLines(lines, 3, 1.0);
+        }
+
+        /// <summary>SanitizeAcceptedLines с фактическими MinWordLen/Sensitivity пользователя.</summary>
+        public static List<string> SanitizeAcceptedLines(IEnumerable<string> lines, int minWordLen, double sensitivity)
+        {
+            var seen = new HashSet<string>();
+            var output = new List<string>();
+            if (lines == null) return output;
+            foreach (string line in lines)
+            {
+                string w = (line ?? "").Trim().ToLowerInvariant();
+                if (w.Length == 0 || !seen.Add(w)) continue;
+                if (ShouldKeepAcceptedEntry(w, minWordLen, sensitivity)) output.Add(w);
+            }
+            return output;
+        }
+
+        /// <summary>Однократная санитизация файла accepted.txt (миграция DefaultsV 10) по умолчанию
+        /// в SettingsStore.Dir. Файл переписывается атомарно и ТОЛЬКО при изменении; ошибки I/O гасятся.
+        /// Возвращает число удалённых записей (-1 — файла нет или чтение/запись не удались).</summary>
+        public static int SanitizeAcceptedFile()
+        {
+            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"), 3, 1.0);
+        }
+
+        /// <summary>Санитизация accepted.txt в SettingsStore.Dir с фактическими MinWordLen/Sensitivity.</summary>
+        public static int SanitizeAcceptedFile(int minWordLen, double sensitivity)
+        {
+            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"), minWordLen, sensitivity);
+        }
+
+        public static int SanitizeAcceptedFile(string path)
+        {
+            return SanitizeAcceptedFile(path, 3, 1.0);
+        }
+
+        /// <summary>Явный путь к accepted.txt; null/пустой путь или отсутствие файла — -1.</summary>
+        public static int SanitizeAcceptedFile(string path, int minWordLen, double sensitivity)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return -1;
+                string[] lines = System.IO.File.ReadAllLines(path);
+                var original = new List<string>();
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string w = lines[i].Trim().ToLowerInvariant();
+                    if (w.Length > 0) original.Add(w);
+                }
+                List<string> kept = SanitizeAcceptedLines(lines, minWordLen, sensitivity);
+                bool same = kept.Count == original.Count;
+                for (int i = 0; same && i < kept.Count; i++)
+                    if (kept[i] != original[i]) same = false;
+                if (same) return 0;
+                var sb = new StringBuilder();
+                for (int i = 0; i < kept.Count; i++) sb.Append(kept[i]).Append(Environment.NewLine);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                try
+                {
+                    System.IO.File.Replace(tmp, path, null);
+                }
+                catch (Exception)
+                {
+                    System.IO.File.Copy(tmp, path, true);
+                    System.IO.File.Delete(tmp);
+                }
+                return original.Count - kept.Count;
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
         }
 
         /// <summary>Ретро-флип одиночной буквы (§7): переворачивается, только если набранное —
@@ -2101,6 +2402,10 @@ namespace OpenSwitcher.Core
             if (restore.EndsWith(" ")) _spaceAtCaretTick = Environment.TickCount; // 'слово␣' — перед кареткой пробел
             LayoutService.SwitchForegroundTo(_fgHwnd, _undoHkl);
             ExpectLayout(_undoHkl);
+            VerifySwitch(_fgHwnd, _undoHkl);
+            _gapActive = true; _gapHkl = _undoHkl; _gapBuf.Clear();
+            _gapDeadline = Environment.TickCount + 550;
+            ArmGapFlushTimer();
             if (S.LockAutoAfterManualSwitch)
             {
                 _autoLocked = true;
@@ -2108,7 +2413,7 @@ namespace OpenSwitcher.Core
             }
             string learned = _undoText;
             Defer(delegate { RememberRejected(learned); RemoveAccepted(learned); }); // слово больше не автозаменяем
-            FireInfo("Отменено: " + restore);
+            FireInfo("Отменено: " + restore + " · больше не исправлять");
             _undoPending = false;
         }
 
@@ -2137,7 +2442,7 @@ namespace OpenSwitcher.Core
             {
                 Log("fix-last-word: exact path");
                 var word = new List<KeyRec>(_lastWord);
-                if (!TryConvertWord(word, 0, false, true))
+                if (!ForceConvertWord(word, _lastWordSepVk, _lastWordSepShift))
                     FireInfo("Раскладка уже верная");
                 return;
             }
@@ -2194,6 +2499,9 @@ namespace OpenSwitcher.Core
         private bool ForceConvertWord(List<KeyRec> word, int trailSepVk, bool trailSepShift)
         {
             UpdateForeground();
+            bool instantAutoReject = _undoPending && _undoFromAuto && !_undoTailBroken &&
+                                     _keysSinceUndoPoint == 0 && UndoBlockReason() == null;
+            string instantRejectText = _undoText;
             if (IsExcludedHere()) { Log("force-flip skip: excluded app"); return false; }
             List<IntPtr> layouts = LayoutService.GetLayouts();
             if (layouts.Count < 2) { Log("force-flip skip: one layout"); return false; }
@@ -2213,24 +2521,9 @@ namespace OpenSwitcher.Core
             }
             if (best == null || best.Text == cur.Text) { Log("force-flip skip: no other reading"); return false; }
 
-            // P2-5: правило хвостового знака-двойника и в ручном флипе ('ghbdtn,' -> 'привет,')
-            string targetText = best.Text;
-            if (word.Count > 1 && IsPunctTwinVk(word[word.Count - 1].Vk) && targetText.Length > 1)
-            {
-                char pc = PunctCharOfVk(word[word.Count - 1].Vk);
-                if (pc != '\0')
-                {
-                    string alt = targetText.Substring(0, targetText.Length - 1) + pc;
-                    string altCore = LanguageTables.LettersOnly(alt);
-                    string baseCore = LanguageTables.LettersOnly(targetText);
-                    bool altValid = WordDict.Has(altCore, best.Lang) ||
-                        (altCore.Length >= 3 && LanguageTables.PossibleWord(altCore, best.Lang));
-                    bool baseValid = WordDict.Has(baseCore, best.Lang) ||
-                        (baseCore.Length >= 3 && LanguageTables.PossibleWord(baseCore, best.Lang));
-                    bool altDict = WordDict.Has(altCore, best.Lang), baseDict = WordDict.Has(baseCore, best.Lang);
-                    if (altValid && (!baseValid || (altDict && !baseDict))) targetText = alt;
-                }
-            }
+            // P2-5: правило хвостового знака-двойника и многоточия и в ручном флипе
+            // ('ghbdtn,' -> 'привет,', 'ghbdtn...' -> 'привет...'; общий Engine.ApplyPunctTail, v1.3.1)
+            string targetText = ApplyPunctTail(word, cur.Text, cur.Lang, best.Text, best.Lang);
 
             TextConverter.ReleaseModifiers();
             TextConverter.InjectMode = S.InputMode;
@@ -2267,6 +2560,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_fgHwnd, best.Hkl);
                 ExpectLayout(best.Hkl);
+                VerifySwitch(_fgHwnd, best.Hkl);
+                _gapActive = true; _gapHkl = best.Hkl; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
 
             // точка отката: повторный Break вернёт исходное слово + разделитель;
@@ -2274,7 +2571,6 @@ namespace OpenSwitcher.Core
             _undoPending = true;
             _undoFromAuto = false;
             _autoRejectEligible = false;
-            _undoErasedByBs = 0;
             _undoText = cur.Text;
             _undoLen = targetText.Length + trailSent.Length; // всё напечатанное: слово + перепечатанный знак
             _undoPrefix = ""; _undoPrefixLen = 0; // force-flip ретро-букву не трогает
@@ -2287,12 +2583,25 @@ namespace OpenSwitcher.Core
             _keysSinceUndoPoint = 0;
             _undoTail.Clear();
             _undoTailBroken = false;
+            _lastWord = new List<KeyRec>(word);
+            _lastWordAt = _undoTick;
+            _lastWordHwnd = _fgHwnd;
+            _lastWordSepVk = trailSepVk;
+            _lastWordSepShift = trailSepShift;
+
+            if (instantAutoReject)
+            {
+                string rejectedFlip = instantRejectText;
+                _noFlipUntil = Environment.TickCount + 5000;
+                Defer(delegate { RememberRejected(rejectedFlip); RemoveAccepted(rejectedFlip); });
+                FireInfo("Отменено: " + rejectedFlip + " · больше не исправлять");
+            }
 
             // самообучение безопасное + P2-5 защита RU->EN в RememberAccepted
             string toCore = LanguageTables.LettersOnly(targetText);
             bool canLearnAccepted = (cur.Lang == 1) ||
                 (!LanguageTables.PossibleWord(cur.Text, 0) && WordDict.HasCore(toCore, 1));
-            if (canLearnAccepted && cur.Text.Length >= 2 && cur.Text == LanguageTables.LettersOnly(cur.Text) &&
+            if (!instantAutoReject && canLearnAccepted && cur.Text.Length >= 2 && cur.Text == LanguageTables.LettersOnly(cur.Text) &&
                 !WordDict.Has(cur.Text, cur.Lang))
             {
                 string learned = cur.Text.ToLowerInvariant();
@@ -2611,6 +2920,10 @@ namespace OpenSwitcher.Core
             {
                 LayoutService.SwitchForegroundTo(_selFgHwnd, target);
                 ExpectLayout(target);
+                VerifySwitch(_selFgHwnd, target);
+                _gapActive = true; _gapHkl = target; _gapBuf.Clear();
+                _gapDeadline = Environment.TickCount + 550;
+                ArmGapFlushTimer();
             }
             if (S.LockAutoAfterManualSwitch)
             {

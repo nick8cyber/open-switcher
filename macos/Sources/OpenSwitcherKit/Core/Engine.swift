@@ -50,7 +50,6 @@ public final class Engine {
     private var noFlipUntil: TimeInterval = 0
     private var markCount = 0
     private var wdTicks = 0
-    private var suppressUntil: TimeInterval = 0
 
     // тап-клавиши смены раскладки (Shift / CapsLock / др.) и двойной Shift
     private var lastShiftDown: TimeInterval = 0
@@ -84,12 +83,11 @@ public final class Engine {
 
     // точка отката последней замены
     private var undoPending = false
-    private var undoFromAuto = false       // true = точка поставлена АВТО-конвертацией (для авто-отказа по BS/Cmd+Z)
-    private var autoRejectEligible = false // P0-4: выживает ТОЛЬКО на серии чистых BS или мгновенных Cmd+Z / Opt+BS без промежуточного ввода
+    private var undoFromAuto = false       // true = точка поставлена АВТО-конвертацией (для авто-отказа по Cmd+Z / Option-тапу)
+    private var autoRejectEligible = false // Запрет №7: выживает ТОЛЬКО для мгновенного Cmd+Z без промежуточного ввода
     private var undoText = ""
     private var undoConvertedTail = ""     // P0-7: реально напечатанный у каретки хвост (для AX-гейта отката)
     private var undoLen = 0
-    private var undoErasedByBs = 0         // сколько символов заменённого слова юзер уже стёр Backspace'ом
     private var undoPrefix = ""
     private var undoPrefixLen = 0
     private var undoSepText = ""
@@ -146,6 +144,11 @@ public final class Engine {
     private var _inputSeq: UInt64 = 0
     private func bumpInputSeq() { stateLock.lock(); _inputSeq &+= 1; stateLock.unlock() }
     private var currentInputSeq: UInt64 { stateLock.lock(); defer { stateLock.unlock() }; return _inputSeq }
+    /// Атомарная эпоха инжекции: инкрементируется на навигацию (стрелки/Home/End) и клик мыши,
+    /// чтобы отменять отложенную задачу в `injectorQueue` до отправки Backspaces, если курсор уже ушёл.
+    private var _injectionEpoch: UInt64 = 0
+    private func bumpInjectionEpoch() { stateLock.lock(); _injectionEpoch &+= 1; stateLock.unlock() }
+    private var injectionEpoch: UInt64 { stateLock.lock(); defer { stateLock.unlock() }; return _injectionEpoch }
     public var uiSettingsActive: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _uiSettingsActive }
         set { stateLock.lock(); _uiSettingsActive = newValue; stateLock.unlock() }
@@ -586,8 +589,10 @@ public final class Engine {
     private func foregroundChanged(alwaysReset: Bool = false) {
         let prevApp = fgApp
         syncForegroundFromWorkspace()
+        LayoutService.refreshOnMain()
         PasswordGuard.forceRefreshOnMain()
         guard alwaysReset || (fgApp != 0 && prevApp != 0 && prevApp != fgApp) else { return }
+        bumpInjectionEpoch()
         requestSessionReset()
     }
 
@@ -638,8 +643,10 @@ public final class Engine {
             guard let refcon = refcon else { return }
             let me = Unmanaged<Engine>.fromOpaque(refcon).takeUnretainedValue()
             let notif = notification as String
+            LayoutService.refreshOnMain()
             PasswordGuard.forceRefreshOnMain()
             if notif == (kAXFocusedWindowChangedNotification as String) {
+                me.bumpInjectionEpoch()
                 me.requestSessionReset()
             } else if notif == (kAXFocusedUIElementChangedNotification as String) {
                 let h = CFHash(element)
@@ -687,7 +694,7 @@ public final class Engine {
             let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
             let curLang = LanguageTables.langOf(LayoutService.render(cur, probe))
             lockAutoSwitch(lang: curLang)
-            noFlipUntil = max(noFlipUntil, Engine.ms() + 1.5)
+            noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         }
         expectedLayoutID = cur.id
         expectedApp = fgApp
@@ -758,6 +765,28 @@ public final class Engine {
         inFlightInjections += 1
         injectorQueue.async { [weak self] in
             TextConverter.sendEnter(shift: shift)
+            self?.performOnTapThread { [weak self] in
+                guard let self = self else { return }
+                self.inFlightInjections = max(0, self.inFlightInjections - 1)
+            }
+        }
+    }
+
+    private func enqueueForwardedTab(shift: Bool) {
+        inFlightInjections += 1
+        injectorQueue.async { [weak self] in
+            TextConverter.sendTab(shift: shift)
+            self?.performOnTapThread { [weak self] in
+                guard let self = self else { return }
+                self.inFlightInjections = max(0, self.inFlightInjections - 1)
+            }
+        }
+    }
+
+    private func enqueueForwardedEsc() {
+        inFlightInjections += 1
+        injectorQueue.async { [weak self] in
+            TextConverter.sendEsc()
             self?.performOnTapThread { [weak self] in
                 guard let self = self else { return }
                 self.inFlightInjections = max(0, self.inFlightInjections - 1)
@@ -962,7 +991,6 @@ public final class Engine {
     private func fireTapIfArmed(code: Int, now: TimeInterval, flags: CGEventFlags) -> Bool {
         guard tapVk != 0, code == tapVk else { return true }
         tapVk = 0
-        if now < suppressUntil { return true }
         let m = heldModsFromFlags(flags)
         let dt = now - tapDownAt
         let minHold = max(0.015, Double(s.tapMinMs) / 1000.0)
@@ -972,7 +1000,7 @@ public final class Engine {
         let alone = tapAlone && !otherShiftStillHeld && !m.ctrl && !m.alt && !m.cmd
             && dt >= minHold && dt < 0.40
         if !alone, s.devLog {
-            logLine(String(format: "tap not fired: tapAlone=%d ctrl=%d alt=%d cmd=%d dt=%.3f suppress=%d", tapAlone ? 1 : 0, m.ctrl ? 1 : 0, m.alt ? 1 : 0, m.cmd ? 1 : 0, dt, now < suppressUntil ? 1 : 0))
+            logLine(String(format: "tap not fired: tapAlone=%d ctrl=%d alt=%d cmd=%d dt=%.3f", tapAlone ? 1 : 0, m.ctrl ? 1 : 0, m.alt ? 1 : 0, m.cmd ? 1 : 0, dt))
         }
         if alone {
             if PasswordGuard.isSecureFocused {
@@ -990,7 +1018,6 @@ public final class Engine {
     private func fireOptionTapIfArmed(code: Int, now: TimeInterval, flags: CGEventFlags) {
         guard optTapVk != 0, code == optTapVk else { return }
         optTapVk = 0
-        if now < suppressUntil && !(undoPending && keysSinceUndoPoint == 0) { return }
         let m = heldModsFromFlags(flags)
         guard !m.ctrl && !m.alt && !m.cmd && !flags.contains(.maskShift) else { return }
         let dt = now - optTapDownAt
@@ -1097,7 +1124,7 @@ public final class Engine {
         }
 
         // Cmd+Z сразу после автозамены — юзер отменил нашу автозамену стандартным Undo:
-        // заносим слово в rejected и включаем кулдаун 5 с (только если это первое действие после автозамены!)
+        // заносим слово в rejected, включаем кулдаун 5 с и показываем плашку (Запрет №7)
         if m.cmd && !shift && !m.alt && !m.ctrl && code == KeyCodeMap.ansiCode(ofLatin: "z") {
             if undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 {
                 let bad = undoText
@@ -1106,6 +1133,7 @@ public final class Engine {
                 removeAccepted(bad)
                 noFlipUntil = now + 5.0
                 undoPending = false
+                fireInfo("Отменено: \(bad) · больше не исправлять")
             }
             autoRejectEligible = false
             if undoPending { undoTailBroken = true }
@@ -1283,17 +1311,9 @@ public final class Engine {
             return true
         }
 
-        // ---- Backspace
+        // ---- Backspace (Запрет №7: обычный BS и Opt+BS/Cmd+BS — редактирование, не отмена и не запись в learned.txt)
         if code == KeyCodeMap.backspace {
             if cmdMods {
-                // Opt+BS / Cmd+BS сразу после ложной автозамены — тоже явное стирание нашего слова
-                if undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && undoTail.isEmpty && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 {
-                    let bad = undoText
-                    logLine("auto-reject via word-BS: '\(bad)'")
-                    rememberRejected(bad)
-                    removeAccepted(bad)
-                    noFlipUntil = now + 5.0
-                }
                 autoRejectEligible = false
                 buf.clear()
                 lastWordSepKey = 0
@@ -1314,21 +1334,7 @@ public final class Engine {
                     autoRejectEligible = false
                 } else {
                     undoTailBroken = true
-                    // Если юзер сразу после автозамены вручную стирает само заменённое слово
-                    // Backspace'ами — учимся на ошибке (только если серия BS пошла без промежуточных символов!)
-                    if undoFromAuto && autoRejectEligible && (now - undoAt) < 8.0 {
-                        undoErasedByBs += 1
-                        let threshold = max(2, undoLen - 1)
-                        if undoErasedByBs >= threshold {
-                            let bad = undoText
-                            logLine("auto-reject via BS×\(undoErasedByBs): '\(bad)'")
-                            rememberRejected(bad)
-                            removeAccepted(bad)
-                            noFlipUntil = now + 5.0
-                            undoPending = false
-                            autoRejectEligible = false
-                        }
-                    }
+                    autoRejectEligible = false
                 }
             }
             if inFlightInjections > 0 {
@@ -1349,7 +1355,7 @@ public final class Engine {
                 lastWordApp = fgApp
             }
             lastWordSepKey = 0
-            if !modified && code == KeyCodeMap.enter && s.fixOnEnter && now >= suppressUntil && !word.isEmpty {
+            if !modified && code == KeyCodeMap.enter && s.fixOnEnter && !word.isEmpty {
                 converted = tryConvertWord(word, resendKey: KeyCodeMap.enter, resendShift: false, manual: false)
             }
             if !converted && autoLocked && !word.isEmpty {
@@ -1378,6 +1384,14 @@ public final class Engine {
             boundaryClean = false
             autoRejectEligible = false
             if undoPending { undoTailBroken = true }
+            if inFlightInjections > 0 && !cmdMods {
+                if code == KeyCodeMap.tab {
+                    enqueueForwardedTab(shift: shift)
+                } else {
+                    enqueueForwardedEsc()
+                }
+                return false
+            }
             return true
         }
 
@@ -1397,12 +1411,20 @@ public final class Engine {
             // Префиксы команд/упоминаний/путей при пустом буфере ('/plan', '@nick', '#tag', '$var'):
             // помечают следующий за ними токен как не-слово до пробела/Enter
             let isSlashPrefix = (code == KeyCodeMap.slash && !shift && buf.count == 0)
-            let isMentionOrTagPrefix = (shift && buf.count == 0 && (code == 0x13 /* @ */ || code == 0x14 /* # */ || code == 0x15 /* $ */))
+            // Открывающая скобка/кавычка при пустом буфере ('(', '[', '"', '«'): граница слова остаётся
+            // чистой — работают '(да)', '(не надо)' и ретро-флип '(а ты)' (v1.3.1)
+            var isOpeningMark = false
+            if !cmdMods && shift && buf.count == 0, let gl = effectiveCurrentLayout(),
+               let ch = LayoutService.renderKey(gl, KeyRec(code, shift, false)) {
+                isOpeningMark = ch == "(" || ch == "[" || ch == "\"" || ch == "«"
+            }
+            let isMentionOrTagPrefix = !isOpeningMark &&
+                (shift && buf.count == 0 && (code == 0x13 /* @ */ || code == 0x14 /* # */ || code == 0x15 /* $ */))
             if isSlashPrefix || isMentionOrTagPrefix {
                 wordTainted = true
             }
 
-            if !cmdMods && s.autoConvertOnWordEnd && now >= suppressUntil && buf.count > 0 {
+            if !cmdMods && s.autoConvertOnWordEnd && buf.count > 0 {
                 let word = buf.snapshot()
                 converted = tryConvertWord(word, resendKey: code, resendShift: shift, manual: false)
             }
@@ -1419,7 +1441,7 @@ public final class Engine {
                 lastWordApp = fgApp
                 lastWordSepKey = code
                 lastWordSepShift = shift
-                if !converted && autoLocked && code == KeyCodeMap.space {
+                if !converted && autoLocked {
                     autoLockedWordsTyped += 1
                 }
             } else {
@@ -1455,10 +1477,13 @@ public final class Engine {
             if cmdMods && undoPending {
                 undoTailBroken = true
             }
-            if plainSpace {
+            // Shift+Space (задержанный мизинец на Shift) — тоже чистая граница слова (v1.3.1)
+            let shiftSpace = code == KeyCodeMap.space && shift && !cmdMods
+            if plainSpace || shiftSpace {
                 wordTainted = false
             }
-            boundaryClean = plainSpace
+            let keepCleanForOpening = isOpeningMark && bufWas == 0 && boundaryClean
+            boundaryClean = plainSpace || shiftSpace || keepCleanForOpening
             buf.clear()
 
             if converted { return false }
@@ -1472,6 +1497,9 @@ public final class Engine {
 
         // ---- Навигация, стрелки, F-клавиши
         if KeyCodeMap.isNavigationKey(code) {
+            bumpInjectionEpoch()
+            gapActive = false
+            gapLayout = nil
             buf.clear()
             lastWordSepKey = 0
             wordTainted = false
@@ -1497,6 +1525,9 @@ public final class Engine {
     private func onMouseDown() {
         PasswordGuard.notifyActivity()
         bumpInputSeq()
+        bumpInjectionEpoch()
+        gapActive = false
+        gapLayout = nil
         if buf.count > 0 { lastWord = buf.snapshot() }
         lastWordSepKey = 0
         lastWordApp = 0
@@ -1645,7 +1676,7 @@ public final class Engine {
         verifySwitch(target: target)
         expectLayout(target)
         lockAutoSwitch(lang: lang)
-        noFlipUntil = Engine.ms() + 1.5
+        noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: target)
         fireInfo(lang == 0 ? "РУС" : "ENG")
     }
@@ -1667,7 +1698,7 @@ public final class Engine {
         verifySwitch(target: other)
         expectLayout(other)
         lockAutoSwitch(lang: lang)
-        noFlipUntil = Engine.ms() + 1.5
+        noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: other)
         fireInfo("Раскладка: \(name)")
     }
@@ -1769,8 +1800,7 @@ public final class Engine {
         // Умный лок после ручного переключения раскладки:
         // Первое слово после тапа Shift защищено на 100% (пароли, ники, одиночные вставки).
         // На последующих словах (autoLockedWordsTyped >= 1), если юзер забыл переключиться обратно
-        // и набрал >= 4 букв явного слова другого языка (цель в основном словаре, а набранное
-        // биграммно невозможно в текущем языке: 'cfqn'->'сайт', 'ghbdtn'->'привет') — снимаем лок.
+        // и набрал >= 3 букв явного слова другого языка (цель в основном словаре, набранное не в словаре) — снимаем лок.
         if !manual && s.lockAutoAfterManualSwitch && autoLocked {
             let elapsed = Engine.ms() - autoLockedAt
             if elapsed >= 10.0 {
@@ -1781,11 +1811,17 @@ public final class Engine {
             } else {
                 let bestCore = LanguageTables.lettersOnly(best.text)
                 let curCore = LanguageTables.lettersOnly(cur.text)
+                let curSurfaceOk: Bool
+                if cur.lang == 1 {
+                    curSurfaceOk = Engine.isPlausibleEnSurface(cur.text, curCore)
+                } else {
+                    curSurfaceOk = cur.text == curCore || (cur.text.hasPrefix(curCore) && cur.text.count == curCore.count + 1)
+                }
+                let curInAnyDict = curSurfaceOk && WordDict.has(curCore, cur.lang)
                 let unambiguousForgotSwitch = autoLockedWordsTyped >= 1
-                    && word.count >= 4
+                    && word.count >= 3
                     && WordDict.hasCore(bestCore, best.lang)
-                    && !WordDict.has(curCore, cur.lang)
-                    && !LanguageTables.possibleWord(curCore, cur.lang)
+                    && !curInAnyDict
                 if unambiguousForgotSwitch {
                     autoLocked = false
                     autoLockedLang = -1
@@ -1798,160 +1834,27 @@ public final class Engine {
             }
         }
 
-        // Порог минимальной длины (s.minWordLen, по умолчанию 3) + закрытый белый список частых 2-буквенных слов
-        if !manual && !acceptedWord && word.count < s.minWordLen {
-            let allowedEnd: Bool
-            if (resendKey == KeyCodeMap.space || resendKey == KeyCodeMap.enter) && !resendShift {
-                allowedEnd = true
-            } else if resendKey != 0 {
-                allowedEnd = (resendKey == KeyCodeMap.comma || resendKey == KeyCodeMap.period ||
-                              (resendShift && resendKey == 0x12 /* 1 = ! */) ||
-                              (resendShift && (resendKey == 0x1A /* 7 = ? */ || resendKey == KeyCodeMap.slash /* ? */)) ||
-                              resendKey == KeyCodeMap.semicolon || resendKey == KeyCodeMap.quote)
-            } else {
-                allowedEnd = false
-            }
-            let bestCore = LanguageTables.lettersOnly(best.text)
-            if !(word.count == 2 && wordStartClean && allowedEnd &&
-                 WordDict.isAllowedTwoLetterAuto(curText: cur.text, bestCore: bestCore, curLang: cur.lang, bestLang: best.lang)) {
-                logLine("convert skip: below minWordLen ('\(cur.text)' -> '\(best.text)')")
-                return false
-            }
-        }
-
-        let curCoreLetters = LanguageTables.lettersOnly(cur.text)
-        // РУ -> EN короткие слова
-        if !manual && !acceptedWord && cur.lang == 0 && best.lang == 1 && word.count < 5 &&
-            (word.count < 3 || WordDict.has(curCoreLetters, 0)) {
-            logLine("convert skip: ru->en short ('\(cur.text)' -> '\(best.text)')")
-            return false
-        }
-
-        // РУ -> EN защита любого реального/возможного русского слова
-        if !manual && !acceptedWord && cur.lang == 0 && best.lang == 1 &&
-            (WordDict.has(curCoreLetters, 0) || LanguageTables.possibleWord(curCoreLetters, 0)) {
-            logLine("convert skip: ru->en real ('\(cur.text)' -> '\(best.text)')")
-            return false
-        }
-
-        if !manual && !acceptedWord && Engine.ms() < noFlipUntil {
+        // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
+        if !manual && Engine.ms() < noFlipUntil {
             logLine("convert skip: cool-down")
             return false
         }
 
-        var bestText = best.text
-        var fuzzyNeighbor: (neighbor: String, dist: Int)? = nil
-        if !manual && !acceptedWord {
-            if let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
-               bestText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) {
-                let alt = String(bestText.dropLast()) + String(pc)
-                let altCore = LanguageTables.lettersOnly(alt)
-                let baseCore = LanguageTables.lettersOnly(bestText)
-                let altValid = WordDict.has(altCore, best.lang) ||
-                    (altCore.count >= 3 && LanguageTables.possibleWord(altCore, best.lang))
-                let baseValid = WordDict.has(baseCore, best.lang) ||
-                    (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, best.lang))
-                let altDict = WordDict.has(altCore, best.lang), baseDict = WordDict.has(baseCore, best.lang)
-                if altValid && (!baseValid || (altDict && !baseDict)) { bestText = alt }
-            }
-            let core = LanguageTables.lettersOnly(bestText)
-            if !WordDict.has(core, best.lang) &&
-                (core.count < 3 || !LanguageTables.possibleWord(core, best.lang)) {
-                let curCore = LanguageTables.lettersOnly(cur.text)
-                if core.count >= 4,
-                   !WordDict.has(curCore, cur.lang),
-                   !(curCore.count >= 3 && LanguageTables.possibleWord(curCore, cur.lang)) {
-                    fuzzyNeighbor = WordDict.dictNeighbor(core, best.lang, maxSubs: 2)
-                }
-                guard let fuzzy = fuzzyNeighbor else {
-                    logLine("convert skip: target-not-in-dict ('\(bestText)')")
-                    return false
-                }
-                logLine("convert: fuzzy-target ('\(bestText)' ≈ '\(fuzzy.neighbor)' dist\(fuzzy.dist))")
-            }
-        }
-
-        if !manual && !Engine.targetShapeOk(bestText) {
-            logLine("convert skip: target-not-letters ('\(bestText)')")
+        // v1.3.1: все алгоритмические ворота — в чистой детерминированной Engine.evaluateWord
+        // (одна функция для движка и тестов; паритет с Engine.EvaluateWord в Engine.cs)
+        let decision = Engine.evaluateWord(word, curText: cur.text, curLang: cur.lang, curScore: cur.score,
+                                           bestText: best.text, bestLang: best.lang, bestScore: best.score,
+                                           resendKey: resendKey, resendShift: resendShift,
+                                           wordStartClean: wordStartClean, manual: manual,
+                                           acceptedWord: acceptedWord, minWordLen: s.minWordLen,
+                                           sensitivity: s.sensitivity)
+        for note in decision.notes { logLine(note) }
+        if !decision.convert {
+            logLine("convert skip: \(decision.reason)")
             return false
         }
-
-        var pass = LanguageTables.shouldConvert(curText: cur.text, curLang: cur.lang, curScore: cur.score,
-                                                bestText: bestText, bestLang: best.lang, bestScore: best.score,
-                                                sensitivity: s.sensitivity)
-        if !pass && acceptedWord && bestText == LanguageTables.lettersOnly(bestText) {
-            pass = true
-        }
-
+        let bestText = decision.bestText
         let bestCore = LanguageTables.lettersOnly(bestText)
-        let curCore = LanguageTables.lettersOnly(cur.text)
-
-        // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
-        // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
-        if !manual && cur.lang == 1 && Self.isAllCapsAcronym(word) {
-            let hasEnVowel = curCore.lowercased().contains(where: { "aeiou".contains($0) })
-            let isRuCapsWord = word.count >= 3 && best.lang == 0 && !hasEnVowel &&
-                fuzzyNeighbor == nil && !WordDict.has(curCore, 1) && WordDict.hasCore(bestCore, 0)
-            if !isRuCapsWord {
-                logLine("convert skip: all-caps acronym ('\(cur.text)')")
-                return false
-            }
-            logLine("convert: ru all-caps word ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if !manual && !acceptedWord && cur.lang == 1 && Engine.isDomainOrFileName(cur.text) {
-            logLine("convert skip: domain/filename ('\(cur.text)')")
-            return false
-        }
-
-        // P0-2: Защита английских слов со знаками препинания ("here.", "it.", "her,", "keys.", "vs."):
-        // если набранное английское ядро — валидное слово в словаре, не переключаем на русский
-        if !manual && !acceptedWord && cur.lang == 1 && best.lang == 0 && WordDict.has(curCore, 1) {
-            logLine("convert skip: en-word with punctuation ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
-
-        if !manual && !acceptedWord && cur.lang == 1 && cur.text.contains("-") {
-            let parts = cur.text.split(separator: "-")
-            if parts.count >= 2 && parts.allSatisfy({ WordDict.has(String($0), 1) }) {
-                logLine("convert skip: en compound word ('\(cur.text)')")
-                return false
-            }
-        }
-
-        // dict-over-score разрешён ТОЛЬКО для чистого основного словаря (hasCore),
-        // чтобы шум из 350k субтитров (Huge) не пробивал скоринг в одиночку
-        if !pass && !acceptedWord && WordDict.hasCore(bestCore, best.lang) && !WordDict.has(curCore, cur.lang) {
-            pass = true
-            logLine("convert: dict-over-score ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if !pass && !acceptedWord && cur.lang == 1 && best.lang == 0 &&
-            cur.text.contains(where: { ",.;'".contains($0) }) &&
-            bestText == bestCore &&
-            LanguageTables.possibleWord(bestCore, 0) &&
-            !WordDict.has(curCore, 1) &&
-            bestCore.count >= 5 {
-            pass = true
-            logLine("convert: punct-twin signal ('\(cur.text)' -> '\(bestText)')")
-        }
-
-        if pass && !acceptedWord && !WordDict.has(bestCore, best.lang) {
-            let need = ((fuzzyNeighbor?.dist ?? 2) == 1 ? 1 : 2) * LanguageTables.baseMargin / max(0.3, s.sensitivity)
-            if best.score - cur.score < need {
-                logLine("convert skip: non-dict margin ('\(cur.text)' -> '\(bestText)')")
-                return false
-            }
-        }
-
-        if pass && !acceptedWord && WordDict.has(curCore, cur.lang) && !WordDict.has(bestCore, best.lang) {
-            logLine("convert skip: cur-in-dict, target-not ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
-        if !pass {
-            logLine("convert skip: score ('\(cur.text)' -> '\(bestText)')")
-            return false
-        }
 
         if Engine.ms() - lastPasteAt < 0.35 {
             logLine("convert skip: paste settle window")
@@ -1987,7 +1890,6 @@ public final class Engine {
         logLine("convert OK: '\(cur.text)' -> '\(bestText)'\(retroLog) (resend=\(resendKey) bs=\(bsCount) app=\(fgProc))")
         lastConvertInfo = "'\(retroPrefix)\(cur.text)' -> '\(retroText)\(bestText)'"
         lastWord = word
-        lastWordSepKey = 0
 
         if resendKey == KeyCodeMap.space {
             lastSpaceTextTick = Engine.ms()
@@ -2004,7 +1906,6 @@ public final class Engine {
         undoPending = resendKey != KeyCodeMap.enter && injOk
         undoFromAuto = !manual
         autoRejectEligible = !manual && undoPending
-        undoErasedByBs = 0
         undoText = cur.text
         undoConvertedTail = retroText + bestText + sentSep
         undoLen = bestText.count + sentSep.count
@@ -2021,9 +1922,38 @@ public final class Engine {
         // Асинхронная инжекция на serial-очереди (0 мс блокировки потока тапа!)
         inFlightInjections += 1
         let finalTargetText = bestText
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
+            let cancelBecauseMoved = {
+                self.logLine("convert cancel-inject: навигация/клик во время инжекции (epoch changed)")
+                if resendKey == KeyCodeMap.enter {
+                    TextConverter.sendEnter()
+                } else if !sepText.isEmpty {
+                    TextConverter.sendUnicode(sepText)
+                }
+                self.performOnTapThread { [weak self] in
+                    guard let self = self else { return }
+                    self.undoPending = false
+                    self.autoRejectEligible = false
+                    self.gapActive = false
+                    self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
+                    self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                }
+            }
+            if self.injectionEpoch != capturedEpoch {
+                cancelBecauseMoved()
+                return
+            }
             let verdict = self.checkScreenBeforeAutoInject(expectedTail: expectedTail, targetText: finalTargetText)
+            if self.injectionEpoch != capturedEpoch {
+                // Пользователь успел кликнуть или сдвинуть курсор стрелкой пока шёл 60 мс AX-опрос —
+                // безопасно отменяем инжекцию (не шлём Backspaces и не переключаем раскладку).
+                cancelBecauseMoved()
+                return
+            }
             if verdict == .alreadyTarget {
                 self.logLine("convert skip-inject: экран уже показывает '\(finalTargetText)' — досылаю только разделитель")
                 self.performOnTapThread { [weak self] in
@@ -2042,6 +1972,7 @@ public final class Engine {
                 } else if !sentSep.isEmpty {
                     TextConverter.sendUnicode(sentSep)
                 }
+                self.fireConverted(retroPrefix + cur.text, retroText + finalTargetText)
             }
             if let bl = targetSwitchLayout {
                 self.switchLayoutOnMain(bl, source: "convert")
@@ -2055,14 +1986,317 @@ public final class Engine {
 
         // ВАЖНО: слепая авто-запись в accepted.txt по 15-секундному таймеру УДАЛЕНА —
         // без клавиши Break на Mac она навсегда цементировала любые случайные срабатывания.
-        fireConverted(retroPrefix + cur.text, retroText + bestText)
         return true
+    }
+
+    // ------------------------------------------------------------------ v1.3.1: чистое ядро решения
+
+    /// Решение по слову, принятое чистой функцией `evaluateWord` (без побочных эффектов).
+    public struct WordDecision {
+        /// Конвертировать ли слово.
+        public var convert: Bool
+        /// Причина отказа (для лога `convert skip: …`) или `CONVERT`.
+        public var reason: String
+        /// Итоговый текст цели (с учётом хвоста-двойника / многоточия).
+        public var bestText: String
+        /// Словарный сосед цели (умный режим), если цель несловарная.
+        public var fuzzy: (neighbor: String, dist: Int)?
+        /// Промежуточные пометки для лога (`dict-over-score`, `fuzzy-target`, …).
+        public var notes: [String]
+    }
+
+    /// Хвосты английских сокращений с апострофом (`don't`, `it's`, `you're`, `we'll`).
+    static let enContractionTails = ["'s", "'t", "'m", "'d", "'re", "'ve", "'ll"]
+
+    /// Продуктивные окончания русских словоформ на «-ю» (`играю`, `знаю`, `делаю`, `стою`, `люблю`).
+    static let ruYuEndings = ["аю", "яю", "ею", "ию", "ою", "ую", "ью", "лю", "рю", "ню"]
+
+    /// Закрытый список реальных TLD и файловых расширений (v1.3.1, `KNOWN_EXTS`).
+    /// Всё, что не в списке ('c.lf' = «сюда», 'k.lb' = «люди»), — НЕ домен и НЕ файл.
+    static let knownExts: Set<String> = [
+        // TLD
+        "com", "org", "net", "edu", "gov", "io", "ai", "dev", "app", "co", "me", "ru", "su", "by", "kz", "ua",
+        "uk", "de", "fr", "nl", "eu", "us", "ca", "au", "jp", "cn", "in", "br", "it", "es", "pl", "cz", "ch", "se",
+        "no", "fi", "dk", "be", "at", "il", "tr", "kr", "tw", "hk", "sg", "nz", "xyz", "top", "pro", "info", "biz",
+        "tech", "cloud", "online", "site", "store", "blog", "gg", "tv", "cc", "ly", "gl", "to", "fm", "sh", "rs",
+        // расширения файлов
+        "py", "js", "ts", "jsx", "tsx", "cs", "swift", "go", "rb", "php", "java", "kt", "kts", "c", "h", "cpp",
+        "hpp", "m", "mm", "sql", "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "scss", "less",
+        "md", "txt", "log", "ini", "cfg", "conf", "env", "lock", "plist", "sln", "csproj", "xcodeproj", "gradle",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "zip", "tar", "gz", "tgz", "7z", "rar",
+        "dmg", "pkg", "exe", "dll", "so", "dylib", "apk", "ipa", "deb", "rpm", "iso", "img", "bin",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "icns", "mp3", "wav", "ogg", "flac", "mp4", "mov", "mkv",
+        "avi", "webm", "ttf", "otf", "woff", "woff2", "pem", "crt", "key", "pub", "cer", "p12", "pfx", "bak", "tmp",
+    ]
+
+    /// Правдоподобная английская «поверхность» набранного: чистые буквы, EN-сокращение с апострофом
+    /// при чисто буквенной основе (`don't`, `it's`) или знаки `,.;'?` СТРОГО в хвосте (`here.`, `her,`).
+    /// Знак-двойник в начале/середине (`,elm`, `to\``, `c.lf`) — это русский текст, не EN-слово.
+    public static func isPlausibleEnSurface(_ curText: String, _ curCore: String) -> Bool {
+        if curText == curCore { return true }
+        let low = curText.lowercased()
+        for tail in enContractionTails where low.hasSuffix(tail) {
+            let stem = String(curText.dropLast(tail.count))
+            if !stem.isEmpty && LanguageTables.lettersOnly(stem) == stem { return true }
+        }
+        if !curCore.isEmpty && curText.hasPrefix(curCore) {
+            let rest = curText.dropFirst(curCore.count)
+            if !rest.isEmpty && rest.allSatisfy({ ",.;'?".contains($0) }) { return true }
+        }
+        return false
+    }
+
+    /// Явная защита EN-сокращений (`don't`, `it's`, `can't`, `let's`): основа или ядро — в словаре EN.
+    static func isProtectedEnContraction(_ curText: String, _ curCore: String) -> Bool {
+        let low = curText.lowercased()
+        guard enContractionTails.contains(where: { low.hasSuffix($0) }),
+              let ap = curText.lastIndex(of: "'") else { return false }
+        let stem = String(curText[..<ap])
+        guard !stem.isEmpty, LanguageTables.lettersOnly(stem) == stem else { return false }
+        return WordDict.has(stem, 1) || WordDict.has(curCore, 1)
+    }
+
+    static func hasProductiveRuYuEnding(_ core: String) -> Bool {
+        let low = core.lowercased()
+        return ruYuEndings.contains(where: { low.hasSuffix($0) })
+    }
+
+    /// Разрешённый разделитель после 2-буквенного слова: пробел/Enter, `!`, `?`, голый `/`
+    /// (= русская `.`: 'lf/' -> «да.»), `)` и `"`.
+    static func twoLetterAllowedEnd(_ resendKey: Int, _ resendShift: Bool) -> Bool {
+        if (resendKey == KeyCodeMap.space || resendKey == KeyCodeMap.enter) && !resendShift { return true }
+        if resendKey == 0 { return false }
+        if resendKey == KeyCodeMap.slash && !resendShift { return true }      // '/' = русская '.'
+        if resendShift && resendKey == 0x1D /* 0 = ) */ { return true }
+        return resendKey == KeyCodeMap.comma || resendKey == KeyCodeMap.period ||
+            (resendShift && resendKey == 0x12 /* 1 = ! */) ||
+            (resendShift && (resendKey == 0x1A /* 7 = ? */ || resendKey == KeyCodeMap.slash /* ? */)) ||
+            resendKey == KeyCodeMap.semicolon || resendKey == KeyCodeMap.quote /* Shift = " */
+    }
+
+    /// Хвост-двойник и многоточие (v1.3.1, общий для авто- и ручного флипа):
+    /// - EN -> RU `..`/`...`: 'ghbdtn...' -> «привет...», если основа словарная/возможная;
+    /// - EN -> RU одиночные `, ; '` (б/ж/э): знак, если основа с буквой НЕсловарная ('crkjybhjdfk,' -> «склонировал,»);
+    /// - EN -> RU одиночная `.` (ю): буква «ю» остаётся только у словарных форм или продуктивных окончаний (-аю, -ую…);
+    /// - RU -> EN хвост `бюжэ`: знак `,.;'`, если `altCore` в словаре EN, а основа — нет.
+    public static func applyPunctTail(_ word: [KeyRec], curText: String, curLang: Int,
+                                      bestText: String, bestLang: Int) -> String {
+        if curLang == 1 && bestLang == 0 && curText.hasSuffix("..") {
+            let dots = curText.hasSuffix("...") ? 3 : 2
+            guard bestText.count > dots else { return bestText }
+            let stem = String(bestText.dropLast(dots))
+            let stemCore = LanguageTables.lettersOnly(stem)
+            if WordDict.has(stemCore, 0) || (stemCore.count >= 3 && LanguageTables.possibleWord(stemCore, 0)) {
+                return stem + String(repeating: ".", count: dots)
+            }
+            return bestText
+        }
+        guard let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
+              bestText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) else { return bestText }
+        let alt = String(bestText.dropLast()) + String(pc)
+        let altCore = LanguageTables.lettersOnly(alt)
+        let baseCore = LanguageTables.lettersOnly(bestText)
+        if curLang == 1 && bestLang == 0 {
+            let altDict = WordDict.has(altCore, 0), baseDict = WordDict.has(baseCore, 0)
+            let altValid = altDict || (altCore.count >= 3 && LanguageTables.possibleWord(altCore, 0))
+            let baseValid: Bool
+            if pc == "." {
+                baseValid = baseDict || (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, 0) &&
+                                         hasProductiveRuYuEnding(baseCore))
+            } else {
+                // несловарные русские формы не оканчиваются на б/ж/э
+                baseValid = baseDict
+            }
+            if altValid && (!baseValid || (altDict && !baseDict)) { return alt }
+            return bestText
+        }
+        if curLang == 0 && bestLang == 1 {
+            if WordDict.has(altCore, 1) && !WordDict.has(baseCore, 1) { return alt }
+            return bestText
+        }
+        return bestText
+    }
+
+    /// Чистая детерминированная оценка слова (v1.3.1): все ворота детектора без побочных эффектов.
+    /// Вызывается из `tryConvertWord`; кулдаун, лок, learned-списки и инжекция остаются снаружи.
+    public static func evaluateWord(_ word: [KeyRec], curText: String, curLang: Int, curScore: Double,
+                                    bestText inBestText: String, bestLang: Int, bestScore: Double,
+                                    resendKey: Int, resendShift: Bool, wordStartClean: Bool,
+                                    manual: Bool, acceptedWord: Bool, minWordLen: Int,
+                                    sensitivity: Double) -> WordDecision {
+        var d = WordDecision(convert: false, reason: "", bestText: inBestText, fuzzy: nil, notes: [])
+        let gated = !manual && !acceptedWord
+
+        // Порог минимальной длины + закрытый белый список частых 2-буквенных слов
+        if gated && word.count < minWordLen {
+            let bestCore0 = LanguageTables.lettersOnly(inBestText)
+            if !(word.count == 2 && wordStartClean && twoLetterAllowedEnd(resendKey, resendShift) &&
+                 WordDict.isAllowedTwoLetterAuto(curText: curText, bestCore: bestCore0, curLang: curLang, bestLang: bestLang)) {
+                d.reason = "below minWordLen ('\(curText)' -> '\(inBestText)')"
+                return d
+            }
+        }
+
+        let curCore = LanguageTables.lettersOnly(curText)
+
+        // EN-сокращения с апострофом ('don't', 'it's', 'can't', 'let's')
+        if gated && curLang == 1 && isProtectedEnContraction(curText, curCore) {
+            d.reason = "en-contraction ('\(curText)')"
+            return d
+        }
+
+        // РУ -> EN короткие слова
+        if gated && curLang == 0 && bestLang == 1 && word.count < 5 &&
+            (word.count < 3 || WordDict.has(curCore, 0)) {
+            d.reason = "ru->en short ('\(curText)' -> '\(inBestText)')"
+            return d
+        }
+
+        // РУ -> EN: защищаем ТОЛЬКО реальные слова словаря (Запрет №3: никакого possibleWord набранного)
+        if gated && curLang == 0 && bestLang == 1 && WordDict.has(curCore, 0) {
+            d.reason = "ru->en real ('\(curText)' -> '\(inBestText)')"
+            return d
+        }
+
+        // Поверхность набранного и членство в словарях (одни и те же флаги во всех воротах ниже)
+        let curSurfaceOk: Bool
+        if curLang == 1 {
+            curSurfaceOk = isPlausibleEnSurface(curText, curCore)
+        } else {
+            curSurfaceOk = curText == curCore || (curText.hasPrefix(curCore) && curText.count == curCore.count + 1)
+        }
+        let curInCore = curSurfaceOk && WordDict.hasCore(curCore, curLang)
+        let curInAnyDict = curSurfaceOk && WordDict.has(curCore, curLang)
+
+        if gated {
+            d.bestText = applyPunctTail(word, curText: curText, curLang: curLang, bestText: inBestText, bestLang: bestLang)
+            let core = LanguageTables.lettersOnly(d.bestText)
+            // Цель: словарь; несловарная «возможная» форма — ТОЛЬКО для русской цели (морфология).
+            // Для английской цели — словарь или словарный сосед (иначе 'мышку' -> 'vsire').
+            let targetValid = WordDict.has(core, bestLang) ||
+                (bestLang == 0 && core.count >= 3 && LanguageTables.possibleWord(core, 0))
+            if !targetValid {
+                if core.count >= 4 && !curInAnyDict &&
+                    !(curSurfaceOk && curCore.count >= 3 && LanguageTables.possibleWord(curCore, curLang)) {
+                    d.fuzzy = WordDict.dictNeighbor(core, bestLang, maxSubs: 2)
+                }
+                guard let fz = d.fuzzy else {
+                    d.reason = "target-not-in-dict ('\(d.bestText)')"
+                    return d
+                }
+                d.notes.append("convert: fuzzy-target ('\(d.bestText)' ≈ '\(fz.neighbor)' dist\(fz.dist))")
+            }
+        }
+
+        let bestText = d.bestText
+        if !manual && !targetShapeOk(bestText) {
+            d.reason = "target-not-letters ('\(bestText)')"
+            return d
+        }
+
+        let bestCore = LanguageTables.lettersOnly(bestText)
+        let bestScoreEff = bestText == inBestText ? bestScore : LanguageTables.score(bestCore, bestLang)
+
+        var pass = LanguageTables.shouldConvert(curText: curText, curLang: curLang, curScore: curScore,
+                                                bestText: bestCore, bestLang: bestLang, bestScore: bestScoreEff,
+                                                sensitivity: sensitivity)
+        if !pass && acceptedWord && bestText == bestCore {
+            pass = true
+        }
+
+        // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
+        // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
+        if !manual && curLang == 1 && isAllCapsAcronym(word) {
+            let hasEnVowel = curCore.lowercased().contains(where: { "aeiou".contains($0) })
+            let isRuCapsWord = word.count >= 3 && bestLang == 0 && !hasEnVowel &&
+                d.fuzzy == nil && !curInAnyDict && WordDict.hasCore(bestCore, 0)
+            if !isRuCapsWord {
+                d.reason = "all-caps acronym ('\(curText)')"
+                return d
+            }
+            d.notes.append("convert: ru all-caps word ('\(curText)' -> '\(bestText)')")
+        }
+
+        // v1.3.1: домены/файлы защищены и для выученных слов (accepted.txt не обходит эти ворота)
+        if !manual && curLang == 1 && isDomainOrFileName(curText, bestCore: bestCore) {
+            d.reason = "domain/filename ('\(curText)')"
+            return d
+        }
+
+        // Защита EN-слов: ядро EN — всегда ('here.', 'her,', 'herb'); Huge EN — только если
+        // цель НЕ из ядра RU ('cerf' -> «сука», ',elm' -> «будь» конвертируются)
+        if gated && curLang == 1 && bestLang == 0 {
+            if curInCore {
+                d.reason = "en-word protected ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+            if curInAnyDict && !WordDict.hasCore(bestCore, 0) {
+                d.reason = "en-word protected (huge) ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+        }
+
+        if gated && curLang == 1 && curText.contains("-") {
+            let parts = curText.split(separator: "-")
+            if parts.count >= 2 && parts.allSatisfy({ WordDict.has(String($0), 1) }) {
+                d.reason = "en compound word ('\(curText)')"
+                return d
+            }
+        }
+
+        // dict-over-score: цель из ядра словаря против набранного вне ядра
+        if !pass && !acceptedWord && WordDict.hasCore(bestCore, bestLang) && !curInCore {
+            pass = true
+            d.notes.append("convert: dict-over-score ('\(curText)' -> '\(bestText)')")
+        }
+
+        // Huge dict-over-score (350k WordDataHuge): цель от 4 букв в словаре, набранное — ни в одном
+        // словаре, у цели есть гласная и разумный скор по чистому ядру ('сфддифсл' -> 'callback')
+        if !pass && !acceptedWord && bestCore.count >= 4 && WordDict.has(bestCore, bestLang) && !curInAnyDict &&
+            LanguageTables.hasVowel(bestCore, bestLang) && bestScoreEff >= -0.75 && bestScoreEff >= curScore - 0.15 {
+            pass = true
+            d.notes.append("convert: huge dict-over-score ('\(curText)' -> '\(bestText)')")
+        }
+
+        if !pass && !acceptedWord && curLang == 1 && bestLang == 0 &&
+            curText.contains(where: { ",.;'".contains($0) }) &&
+            bestText == bestCore &&
+            LanguageTables.possibleWord(bestCore, 0) &&
+            !curInAnyDict &&
+            bestCore.count >= 5 {
+            pass = true
+            d.notes.append("convert: punct-twin signal ('\(curText)' -> '\(bestText)')")
+        }
+
+        if pass && !acceptedWord && !WordDict.has(bestCore, bestLang) {
+            let need = ((d.fuzzy?.dist ?? 2) == 1 ? 1 : 2) * LanguageTables.baseMargin / max(0.3, sensitivity)
+            if bestScoreEff - curScore < need {
+                d.reason = "non-dict margin ('\(curText)' -> '\(bestText)')"
+                return d
+            }
+        }
+
+        if pass && !acceptedWord && curInAnyDict && !WordDict.has(bestCore, bestLang) {
+            d.reason = "cur-in-dict, target-not ('\(curText)' -> '\(bestText)')"
+            return d
+        }
+        if !pass {
+            d.reason = "score ('\(curText)' -> '\(bestText)')"
+            return d
+        }
+        d.convert = true
+        d.reason = "CONVERT"
+        return d
     }
 
     public static func targetShapeOk(_ t: String) -> Bool {
         let core = LanguageTables.lettersOnly(t)
         if core.isEmpty { return false }
         if t == core || (t.count == core.count + 1 && t.hasPrefix(core)) {
+            return true
+        }
+        // Многоточие после слова: «привет..», «привет...» (v1.3.1)
+        if t == core + ".." || t == core + "..." {
             return true
         }
         // Разрешаем дефисные слова: "какой-то", "из-за", "кто-нибудь" (P1-3)
@@ -2077,20 +2311,102 @@ public final class Engine {
         return false
     }
 
-    public static func isDomainOrFileName(_ text: String) -> Bool {
+    /// Домен или имя файла: хвост после последней точки — из закрытого списка `knownExts`.
+    /// Однобуквенные Си-расширения (`.c`, `.h`, `.m`) — файл ТОЛЬКО если `bestCore` не из ядра
+    /// русского словаря ('main.c' — файл, 'gk.c' = «плюс» — слово).
+    public static func isDomainOrFileName(_ text: String, bestCore: String = "") -> Bool {
         guard text.contains(".") else { return false }
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { return false }
         for (i, p) in parts.enumerated() {
             if p.isEmpty { return false }
             if i == parts.count - 1 {
-                if p.count < 1 || p.count > 6 { return false }
-                if !p.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") }) { return false }
+                let ext = p.lowercased()
+                if !knownExts.contains(ext) { return false }
+                if ext.count == 1 && !bestCore.isEmpty && WordDict.hasCore(bestCore, 0) { return false }
             } else {
                 if !p.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }) { return false }
             }
         }
         return true
+    }
+
+    // ------------------------------------------------------------------ v1.3.1: санитизация accepted.txt
+
+    /// Клавиши слова, набранного в ru/en раскладке по статическим картам ЙЦУКЕН/QWERTY
+    /// (Shift — у заглавных букв и Shift-знаков `:<>"{}~`). Пустой массив — символ вне карт.
+    public static func keysOfText(_ text: String, fromRu: Bool) -> [KeyRec] {
+        let upper = fromRu ? CharMaps.ruUpper : CharMaps.enUpper
+        var keys: [KeyRec] = []
+        for ch in text {
+            let code = CharMaps.keyCode(ofChar: ch, fromRu: fromRu)
+            if code < 0 { return [] }
+            keys.append(KeyRec(code, upper.contains(ch), false))
+        }
+        return keys
+    }
+
+    /// Оставить ли запись `accepted.txt` (миграция defaultsV 13). Запись живёт, ТОЛЬКО если она:
+    /// 2…24 чистых буквы одного языка; не словарное слово своего языка; цель проходит `targetShapeOk`;
+    /// для RU-набора — `canLearnAccepted` (не `possibleWord` RU и цель из ядра EN); и штатный
+    /// `evaluateWord` её НЕ конвертирует (иначе запись не нужна и лишь обходит ворота).
+    /// `minWordLen`/`sensitivity` — фактические настройки пользователя (по умолчанию 3 и 1.0).
+    public static func shouldKeepAcceptedEntry(_ raw: String, minWordLen: Int = 3,
+                                               sensitivity: Double = 1.0) -> Bool {
+        let w = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard w.count >= 2 && w.count <= 24, w == LanguageTables.lettersOnly(w) else { return false }
+        let curLang = LanguageTables.langOf(w)
+        guard curLang >= 0, !WordDict.has(w, curLang) else { return false }
+        let bestLang = curLang == 1 ? 0 : 1
+        let bestText = CharMaps.mapText(w, toRu: curLang == 1)
+        guard targetShapeOk(bestText) else { return false }
+        let bestCore = LanguageTables.lettersOnly(bestText)
+        guard LanguageTables.langOf(bestCore) == bestLang else { return false }
+        if curLang == 0 && (LanguageTables.possibleWord(w, 0) || !WordDict.hasCore(bestCore, 1)) { return false }
+        let keys = keysOfText(w, fromRu: curLang == 0)
+        guard keys.count == w.count else { return false }
+        let d = evaluateWord(keys, curText: w, curLang: curLang, curScore: LanguageTables.score(w, curLang),
+                             bestText: bestText, bestLang: bestLang, bestScore: LanguageTables.score(bestCore, bestLang),
+                             resendKey: KeyCodeMap.space, resendShift: false, wordStartClean: true,
+                             manual: false, acceptedWord: false, minWordLen: minWordLen, sensitivity: sensitivity)
+        return !d.convert
+    }
+
+    /// Чистая фильтрация строк `accepted.txt` (без диска): trim + lowercase, `shouldKeepAcceptedEntry`,
+    /// дедупликация с сохранением порядка.
+    public static func sanitizeAcceptedLines(_ lines: [String], minWordLen: Int = 3,
+                                             sensitivity: Double = 1.0) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for line in lines {
+            let w = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if w.isEmpty || seen.contains(w) { continue }
+            seen.insert(w)
+            if shouldKeepAcceptedEntry(w, minWordLen: minWordLen, sensitivity: sensitivity) { out.append(w) }
+        }
+        return out
+    }
+
+    /// Однократная санитизация файла `accepted.txt` (миграция defaultsV 13). Файл переписывается
+    /// атомарно и ТОЛЬКО при изменении; ошибки I/O гасятся. Возвращает число удалённых записей
+    /// (nil — файла нет или чтение/запись не удались).
+    @discardableResult
+    public static func sanitizeAcceptedFile(atPath path: String? = nil, minWordLen: Int = 3,
+                                            sensitivity: Double = 1.0) -> Int? {
+        let p = path ?? (SettingsStore.dir + "/accepted.txt")
+        guard FileManager.default.fileExists(atPath: p),
+              let text = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
+        let lines = text.components(separatedBy: .newlines)
+        let original = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        let kept = sanitizeAcceptedLines(lines, minWordLen: minWordLen, sensitivity: sensitivity)
+        if kept == original { return 0 }
+        let content = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+        do {
+            try content.write(toFile: p, atomically: true, encoding: .utf8)
+        } catch {
+            return nil
+        }
+        return original.count - kept.count
     }
 
     static func sepInLayout(_ code: Int, _ shift: Bool, _ layout: LayoutService.LayoutData?, _ typed: String) -> String {
@@ -2172,11 +2488,28 @@ public final class Engine {
         autoRejectEligible = false
 
         inFlightInjections += 1
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("undo cancel-inject: навигация/клик до начала инжекции")
+                self.performOnTapThread { [weak self] in
+                    guard let self = self else { return }
+                    self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                }
+                return
+            }
             // P0-7: AX-гейт перед откатом — не стирать чужой текст при рассинхроне каретки
             if !expectedScreenTail.isEmpty {
                 let gate = self.verifyTailForManualAction(expectedScreenTail)
+                if self.injectionEpoch != capturedEpoch {
+                    self.logLine("undo cancel-inject: навигация/клик во время AX-проверки")
+                    self.performOnTapThread { [weak self] in
+                        guard let self = self else { return }
+                        self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                    }
+                    return
+                }
                 if gate.available && !gate.matches {
                     self.logLine("undo REFUSED: у каретки '\(gate.actual)' вместо '\(expectedScreenTail)'")
                     self.fireInfo("У курсора другой текст — отмена пропущена")
@@ -2201,8 +2534,10 @@ public final class Engine {
             self.fireInfo(wasAuto ? "Отменено: \(restore) · больше не исправлять" : "Возвращено: \(restore)")
             self.performOnTapThread { [weak self] in
                 guard let self = self else { return }
-                self.noFlipUntil = Engine.ms() + 5.0
-                if restore.hasSuffix(" ") { self.lastSpaceTextTick = Engine.ms() }
+                let now = Engine.ms()
+                self.noFlipUntil = now + 5.0
+                self.lastWordAt = now
+                if restore.hasSuffix(" ") { self.lastSpaceTextTick = now }
                 if let targetL = ul {
                     let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
                     let lang = LanguageTables.langOf(LayoutService.render(targetL, probe))
@@ -2302,20 +2637,10 @@ public final class Engine {
 
         let curLayoutObj = layouts.first(where: { $0.id == cur.layoutID })
         let bestLayoutObj = layouts.first(where: { $0.id == best.layoutID })
-        // P2-5: правило хвостового знака-двойника и в ручном флипе ('ghbdtn,' -> 'привет,')
-        var targetText = best.text
-        if let lastKey = word.last, word.count > 1, KeyCodeMap.isPunctTwinKey(lastKey.code),
-           targetText.count > 1, let pc = KeyCodeMap.punctCharOfKey(lastKey.code) {
-            let alt = String(targetText.dropLast()) + String(pc)
-            let altCore = LanguageTables.lettersOnly(alt)
-            let baseCore = LanguageTables.lettersOnly(targetText)
-            let altValid = WordDict.has(altCore, best.lang) ||
-                (altCore.count >= 3 && LanguageTables.possibleWord(altCore, best.lang))
-            let baseValid = WordDict.has(baseCore, best.lang) ||
-                (baseCore.count >= 3 && LanguageTables.possibleWord(baseCore, best.lang))
-            let altDict = WordDict.has(altCore, best.lang), baseDict = WordDict.has(baseCore, best.lang)
-            if altValid && (!baseValid || (altDict && !baseDict)) { targetText = alt }
-        }
+        // P2-5: правило хвостового знака-двойника и многоточия и в ручном флипе
+        // ('ghbdtn,' -> 'привет,', 'ghbdtn...' -> 'привет...'; общий Engine.applyPunctTail, v1.3.1)
+        let targetText = Engine.applyPunctTail(word, curText: cur.text, curLang: cur.lang,
+                                               bestText: best.text, bestLang: best.lang)
         let trailLen = trailSepKey != 0 ? 1 : 0
         let trailTyped = trailSepKey != 0 ? TextConverter.renderKeyChar(keyCode: trailSepKey, shift: trailSepShift, layout: curLayoutObj) : ""
         let trailSent = Engine.sepInLayout(trailSepKey, trailSepShift, bestLayoutObj, trailTyped)
@@ -2351,7 +2676,6 @@ public final class Engine {
         undoPending = true
         undoFromAuto = false
         autoRejectEligible = false
-        undoErasedByBs = 0
         undoText = fromText
         undoConvertedTail = toText + trailSent
         undoLen = toText.count + trailSent.count
@@ -2373,16 +2697,18 @@ public final class Engine {
         lastWordSepShift = trailSepShift
 
         inFlightInjections += 1
+        let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
-            let gate = self.verifyTailForManualAction(expectedTail)
-            if gate.available && !gate.matches {
-                self.logLine("force-flip REFUSED: у каретки '\(gate.actual)' вместо '\(expectedTail)'")
-                self.fireInfo("У курсора другое слово — выдели его и нажми Option")
+            let rollbackTapState = {
                 self.performOnTapThread { [weak self] in
                     guard let self = self else { return }
                     self.undoPending = false
                     self.undoTailBroken = true
+                    self.gapActive = false
+                    self.gapLayout = nil
+                    self.expectedLayoutID = nil
+                    self.lastSpaceTextTick = 0
                     self.lastWord = prevLastWord
                     self.lastWordAt = prevLastWordAt
                     self.lastWordApp = prevLastWordApp
@@ -2390,6 +2716,22 @@ public final class Engine {
                     self.lastWordSepShift = prevLastWordSepShift
                     self.inFlightInjections = max(0, self.inFlightInjections - 1)
                 }
+            }
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("force-flip cancel-inject: навигация/клик до начала инжекции")
+                rollbackTapState()
+                return
+            }
+            let gate = self.verifyTailForManualAction(expectedTail)
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("force-flip cancel-inject: навигация/клик во время AX-проверки")
+                rollbackTapState()
+                return
+            }
+            if gate.available && !gate.matches {
+                self.logLine("force-flip REFUSED: у каретки '\(gate.actual)' вместо '\(expectedTail)'")
+                self.fireInfo("У курсора другое слово — выдели его и нажми Option")
+                rollbackTapState()
                 return
             }
 
@@ -2469,8 +2811,9 @@ public final class Engine {
                     _ = self.forceConvertWord(self.lastWord, trailSepKey: 0, skipRejected: true, skipLearn: true)
                     return
                 }
-                self.logLine("caramba-flip: refuse (no fresh word or selection)")
-                self.fireInfo("Нет свежего слова у курсора — выдели текст и нажми Option")
+                self.logLine("caramba-flip: select-left fallback")
+                TextConverter.sendCombo(keyCode: 0x7B /* Left */, mods: HK.ALT | HK.SHIFT)
+                self.beginFixSelection(fromFixWord: true)
             }
         }
     }
@@ -2552,9 +2895,11 @@ public final class Engine {
     private func restartSelTimerOnMain() {
         dispatchPrecondition(condition: .onQueue(.main))
         selTimer?.invalidate()
-        selTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.selPollTickOnMain()
         }
+        RunLoop.main.add(t, forMode: .common)
+        selTimer = t
     }
 
     private func deselectIfOursOnMain() {
@@ -2648,6 +2993,20 @@ public final class Engine {
         TextConverter.sendCombo(keyCode: KeyCodeMap.ansiCode(ofLatin: "v"), mods: HK.CMD)
         logLine("sel: pasted converted (\(text.count) chars, lang=\(lang))")
         lastConvertInfo = "sel '\(text)' -> '\(converted)'"
+
+        // Самообучение на одиночном выделенном слове (паритет с Engine.cs: защита canLearnAccepted для RU->EN)
+        let trimmedSel = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let convCore = LanguageTables.lettersOnly(converted.trimmingCharacters(in: .whitespacesAndNewlines))
+        let canLearnAccepted = (lang == 1) ||
+            (!LanguageTables.possibleWord(trimmedSel, 0) && WordDict.hasCore(convCore, 1))
+        if converted != text && canLearnAccepted &&
+            trimmedSel.count >= max(3, s.minWordLen) && trimmedSel.count <= 24 &&
+            trimmedSel == LanguageTables.lettersOnly(trimmedSel) &&
+            !WordDict.has(trimmedSel, lang) {
+            let learnedSel = trimmedSel.lowercased()
+            if isRejected(learnedSel) { removeRejected(learnedSel) }
+            rememberAccepted(learnedSel)
+        }
 
         let targetLang = lang == 1 ? 0 : 1
         if let target = LayoutService.findLayoutByLang(targetLang) {
