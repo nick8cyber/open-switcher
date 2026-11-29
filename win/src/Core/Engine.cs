@@ -2270,13 +2270,13 @@ namespace OpenSwitcher.Core
         /// Возвращает число удалённых записей (-1 — файла нет или чтение/запись не удались).</summary>
         public static int SanitizeAcceptedFile()
         {
-            return SanitizeAcceptedFile(null, 3, 1.0);
+            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"), 3, 1.0);
         }
 
         /// <summary>Санитизация accepted.txt в SettingsStore.Dir с фактическими MinWordLen/Sensitivity.</summary>
         public static int SanitizeAcceptedFile(int minWordLen, double sensitivity)
         {
-            return SanitizeAcceptedFile(null, minWordLen, sensitivity);
+            return SanitizeAcceptedFile(System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"), minWordLen, sensitivity);
         }
 
         public static int SanitizeAcceptedFile(string path)
@@ -2284,10 +2284,9 @@ namespace OpenSwitcher.Core
             return SanitizeAcceptedFile(path, 3, 1.0);
         }
 
-        /// <summary>path == null — accepted.txt в SettingsStore.Dir.</summary>
+        /// <summary>Явный путь к accepted.txt; null/пустой путь или отсутствие файла — -1.</summary>
         public static int SanitizeAcceptedFile(string path, int minWordLen, double sensitivity)
         {
-            if (path == null) path = System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt");
             try
             {
                 if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return -1;

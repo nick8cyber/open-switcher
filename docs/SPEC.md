@@ -702,6 +702,12 @@ ShouldConvert: margin = 0.22/max(0.3, sens); best+RowBoost < cur+margin → no;
   удаляется; дедупликация с сохранением порядка; файл переписывается атомарно
   и только при изменении, ошибки I/O гасятся. Чистая функция
   `sanitizeAcceptedLines` покрыта SelfTest.
+  Если `settings.ini` отсутствует, но `accepted.txt` уже существует (апгрейд с
+  v1.2.x без сохранённых настроек), `SettingsStore.load()` / `SettingsStore.Load()`
+  тоже однократно санитизирует `accepted.txt` (дефолтные `minWordLen`/`sensitivity`)
+  и сразу сохраняет `settings.ini` с `DefaultsV=13` (macOS) / `DefaultsV=10`
+  (Windows) — повторного прогона не будет. Чистая установка (нет ни
+  `settings.ini`, ни `accepted.txt`) на macOS ничего не пишет.
 - **rejected** (никогда не конвертировать): слова, отменённые явным откатом
   (Break/хоткей, мгновенный Option-тап, мгновенный Cmd+Z/Ctrl+Z — §4), и
   force-flip-откаты. Backspace/Opt+BS/Cmd+BS/Ctrl+BS сюда НЕ пишут (Запрет №7).
@@ -954,7 +960,9 @@ HotFixWordVk=32(Ctrl), HotRuVk=160(тап), HotEnVk=161(тап), HotAutoToggleVk
 Миграции v1.3.1: macOS `defaultsV 13` — `LockAutoAfterManualSwitch=0` и
 санитизация `accepted.txt` (§12); Windows `DefaultsV 10` — санитизация
 `accepted.txt`; чистая установка Windows сохраняет дефолты конструктора
-(`DefaultsV=10`) без прогона старых миграций.
+(`DefaultsV=10`) без прогона старых миграций. Нет `settings.ini`, но есть
+`accepted.txt` (апгрейд с v1.2.x без сохранённых настроек) — санитизация `accepted.txt`
+выполняется однократно и фиксируется записью `DefaultsV=13` / `DefaultsV=10` (§12).
 
 `MinWordLen` (по умолчанию `3`) активно участвует в словесных воротах обеих платформ:
 слова короче `MinWordLen` не авто-конвертируются, кроме закрытого белого списка

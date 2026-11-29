@@ -106,7 +106,16 @@ public enum SettingsStore {
 
     public static func load() -> Settings {
         var s = Settings()
-        guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else { return s }
+        guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else {
+            // settings.ini нет, но accepted.txt есть — апгрейд с v1.2.x без сохранённых
+            // настроек: однократная санитизация (миграция defaultsV 13) и save(s) фиксирует
+            // DefaultsV=13. Чистая установка (нет accepted.txt) — без записи.
+            if FileManager.default.fileExists(atPath: dir + "/accepted.txt") {
+                Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
+                save(s)
+            }
+            return s
+        }
         for line in text.components(separatedBy: .newlines) { applyLine(s, line) }
         migrate(&s)
         return s

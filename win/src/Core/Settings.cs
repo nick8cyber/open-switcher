@@ -87,6 +87,10 @@ namespace OpenSwitcher.Core
             // сохраняем их один раз и НЕ прогоняем через старые миграции
             if (!fileExists)
             {
+                // settings.ini нет, но accepted.txt есть (апгрейд без сохранённых настроек):
+                // однократная санитизация (миграция DefaultsV 10), Save фиксирует DefaultsV=10
+                if (File.Exists(Path.Combine(Dir, "accepted.txt")))
+                    Engine.SanitizeAcceptedFile(s.MinWordLen, s.Sensitivity);
                 Save(s);
                 return s;
             }
