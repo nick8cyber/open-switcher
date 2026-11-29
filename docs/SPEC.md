@@ -1090,8 +1090,8 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
     атомарной заменой через staging на том же томе (`ditto` → снятие
     `com.apple.quarantine` → `codesign --verify --deep --strict` → `replaceItemAt`/`moveItem`),
     маппит ошибки `EACCES`/`EPERM` (включая `replaceItemAt`) на `notWritable` с подсказкой
-    Finder и обновляет `LaunchAgent` (`Autostart`) при включённом автозапуске;
-    `relaunchApp` передаёт аргументы позиционно (`$1`, `$2`) с ограниченным таймаутом
+    Finder и атомарно перезаписывает plist `LaunchAgent` (`Autostart`) на диске без вызова `launchctl`
+    при включённом автозапуске; `relaunchApp` передаёт аргументы позиционно (`$1`, `$2`) с ограниченным таймаутом
     (`≤ 6 с`) и выходит без блокировки dirty-алертом настроек; `Engine` защищает
     `tap`/`tapRunLoop` мьютексом `stateLock`; `resetTccAndRelaunch` после модального
     подтверждения использует отвязанный `/bin/sh`-хелпер с позиционными аргументами
@@ -1220,12 +1220,12 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - `accessibility`: `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility` (fallback `com.apple.preference.security?Privacy_Accessibility`).
    - `inputMonitoring`: `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent` (fallback `com.apple.preference.security?Privacy_ListenEvent`; нерабочий anchor `Privacy_InputMonitoring` запрещён).
 2. **Классификация расположения (`AppInstallLocation.classify(bundlePath:)`):**
-   - Перед проверкой и сам входной путь, и эталонный `~/Applications/` нормализуются в строгом порядке: сначала раскрывается тильда (`(path as NSString).expandingTildeInPath`), затем раскрываются симлинки (`URL(fileURLWithPath:).resolvingSymlinksInPath().path`), затем при наличии префикса firmlink `/System/Volumes/Data` он срезается (чтобы `/System/Volumes/Data/Applications/OpenSwitcher.app` нормализовался к `/Applications/OpenSwitcher.app`).
+   - Перед проверкой и сам входной путь, и эталонный `~/Applications` нормализуются в строгом порядке: сначала раскрывается тильда (`(path as NSString).expandingTildeInPath`), затем раскрываются симлинки (`URL(fileURLWithPath:).resolvingSymlinksInPath().path` — с учётом того, что `URL.path` срезает завершающий `/`), затем при наличии точного префикса `"/System/Volumes/Data/"` (с границей слэша, чтобы не задеть `/System/Volumes/DataBackup/...`) он заменяется на `"/"` (нормализуя `/System/Volumes/Data/Applications/OpenSwitcher.app` к `/Applications/OpenSwitcher.app`). Проверка префиксов каталогов выполняется строго по границе слэша: `"/Applications/"` и `normalize("~/Applications") + "/"` (чтобы `~/ApplicationsOld/OpenSwitcher.app` не попадал в `.applications`).
    - Нормативная таблица выходов (`InstallLocationStatus`, порядок строк строгий):
 
 | Условие пути (порядок проверки) | Итог | `needsMove` |
 |---|---|---|
-| Начинается с `/Applications/` или нормализованного `~/Applications/` | `.applications` | `false` |
+| Начинается с `/Applications/` или `normalize("~/Applications") + "/"` | `.applications` | `false` |
 | Содержит `/AppTranslocation/` | `.translocated` | `true` |
 | Содержит `/.build/`, `/DerivedData/`, `/macos/build/` или не оканчивается на `.app` | `.devBuild` | `false` |
 | Начинается с `/Volumes/` | `.diskImage` | `true` |
@@ -1248,13 +1248,14 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - Целевой путь всегда канонический: `<destApp> = <destRoot>/OpenSwitcher.app` (даже если исходный файл был переименован браузером вроде `OpenSwitcher 2.app`). Копирование выполняется во временный staging-бандл на том же томе (`<destRoot>/.OpenSwitcher.app.staging-<pid>`) через `/usr/bin/ditto` с `defer`-очисткой staging-пути при любом исходе.
    - Перед заменой целевого `.app` снимается `com.apple.quarantine` (`/usr/bin/xattr -dr com.apple.quarantine <staging>`) и проверяется целостность подписи (`/usr/bin/codesign --verify --deep --strict <staging>`); при ненулевом коде возврата замена прерывается с `AppMoveError.commandFailed`, оставляя прежнюю копию в `/Applications` нетронутой.
    - Если `destRoot` недоступен на запись или `replaceItemAt` / `moveItem` отклоняется ОС с `EACCES`/`EPERM` (включая ограничение `App Management` на macOS 13+ при замене старой сборки), возвращается явная ошибка `AppMoveError.notWritable(destRoot)` с выводом в UI и предложением кнопки «Показать в Finder».
-   - После успешного `replaceItemAt` / `moveItem` вызывается `Autostart.refreshExecutablePathIfEnabled(<destApp>/Contents/MacOS/OpenSwitcher)` (в `macos/Sources/OpenSwitcherKit/Core/Settings.swift`), обновляющий и перезагружающий `~/Library/LaunchAgents/com.openswitcher.app.plist` только если файл автозапуска уже существует; дубликат уровня `.other` перемещается в Корзину (`trashItem`), не затрагивая образы `/Volumes/` и `/AppTranslocation/`.
+   - После успешного `replaceItemAt` / `moveItem` вызывается `Autostart.refreshExecutablePathIfEnabled(<destApp>/Contents/MacOS/OpenSwitcher)` (в `macos/Sources/OpenSwitcherKit/Core/Settings.swift`), который при существовании `~/Library/LaunchAgents/com.openswitcher.app.plist` только атомарно перезаписывает его на диске (`atomically: true`). Вызов `launchctl bootout`/`unload`/`bootstrap`/`load` внутри `refreshExecutablePathIfEnabled` **строго запрещён** (чтобы `bootout` не убил текущий процесс по `SIGTERM` до завершения переноса, а `bootstrap` при `RunAtLoad = true` не конкурировал с `open -n` из `relaunchApp`; при `KeepAlive = false` текущую сессию перезапускает `Permissions.relaunchApp(appPath: destApp)`, а обновлённый `plist` сработает при следующем входе в систему). Дубликат уровня `.other` перемещается в Корзину (`trashItem`), не затрагивая образы `/Volumes/` и `/AppTranslocation/`.
 2. **Безопасный перезапуск (`Permissions.relaunchApp` в `macos/Sources/OpenSwitcherKit/Core/Permissions.swift`):**
    - `/bin/sh` запускается со строгими позиционными параметрами `["-c", script, "openswitcher-relaunch", String(pid), targetPath]` (`"$1"`, `"$2"`, без интерполяции PID и пути в текст скрипта).
    - Ожидание выхода текущего PID ограничено таймаутом (`60 * 0.1 с = 6 с`): если старый процесс за это время не завершился, helper выходит без вечного висения; после выхода старого процесса и завершения освобождения файлового `flock` делается пауза `0.15 с` и вызывается `open -n "$2"`.
    - Текущий процесс завершается немедленно через скрытие окон (`NSApp.windows.forEach { $0.orderOut(nil) }`) и `exit(0)` (вместо `NSApp.terminate(nil)`), чтобы dirty-алерт `SettingsWindowController` не заблокировал перезапуск.
 3. **Запрет тапа до переноса и потокобезопасность `tap` (`macos/Sources/OpenSwitcherKit/Core/Engine.swift`):**
    - Пока `AppInstallLocation.current().needsMove == true`, вызов `createTapPort()` строго запрещён во всех точках (`startTap()`, 10-секундный watchdog-таймер в `ensureTapThread()` и `retryTapIfNeeded()`). В `startTap()`, если `needsMove == true`, движок не создаёт `CGEventTap`, а сразу планирует `onboardingCheckOnMain()` на `main` (с учётом `onboardingAllowed` / `OS_DISABLE_TAP=1`), чтобы окно переноса открывалось мгновенно без 2-секундной задержки и обращения к TCC с временного пути.
+   - В `Engine.onboardingCheckOnMain()` проверяется только `guard onboardingAllowed else { return }` **без требования `tapThread != nil`**, чтобы немедленный возврат из `startTap()` при `needsMove == true` гарантированно открывал онбординг.
    - Поля `_tap: CFMachPort?` и `_tapRunLoop: CFRunLoop?` защищены общим мьютексом `stateLock` во всех чтениях и записях между `main` и потоком `OpenSwitcherTap`.
    - `Engine.retryTapIfNeeded()` вызывается с 1-секундного тика `OnboardingView` (пока `!assessment.location.needsMove && !tapAlive`), читает ссылку на `tapRunLoop` под `stateLock` и при `!needsMove && tap == nil` ставит задачу в `tapRunLoop` через `CFRunLoopPerformBlock` + `CFRunLoopWakeUp`; создание `createTapPort()` и `CFRunLoopAddSource` выполняется строго на потоке `OpenSwitcherTap` с повторной проверкой `self.tap == nil` (исключает гонку с 10-секундным таймером и утечку второго `CFMachPort`).
 4. **Окно онбординга и безопасный сброс TCC (`macos/Sources/OpenSwitcherKit/UI/OnboardingWindow.swift`, `macos/Sources/OpenSwitcherKit/Core/Permissions.swift`):**
