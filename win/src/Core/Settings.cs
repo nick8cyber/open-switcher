@@ -83,9 +83,16 @@ namespace OpenSwitcher.Core
                 }
             }
             catch (Exception) { }
+            // чистая установка: дефолты конструктора уже актуальны (DefaultsV = 9),
+            // сохраняем их один раз и НЕ прогоняем через старые миграции
+            if (!fileExists)
+            {
+                Save(s);
+                return s;
+            }
             // миграция на безопасные дефолты: старые настройки могли держать
             // автоисправление и double-shift включёнными
-            if (!fileExists || s.DefaultsV < 2)
+            if (s.DefaultsV < 2)
             {
                 s.FixOnEnter = false;
                 s.AutoConvertOnWordEnd = false;
