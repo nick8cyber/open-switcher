@@ -840,8 +840,13 @@ Manual-путь (Break) в парольных полях работает.
   Выделение читается на main (семафор — инвариант TSM-краша).
 
 
-Разрешения macOS: Accessibility (инжекция+AX), Input Monitoring (чтение
-событий). Без них — тихая деградация: события не читаются/не инжектируются.
+Разрешения macOS: Accessibility (`Privacy_Accessibility`, инжекция + AX), Input Monitoring
+(`Privacy_ListenEvent`, чтение событий). Онбординг (`OnboardingWindow.swift`) проверяет
+размещение в `/Applications` с 1-клик переносом через `ditto`, открывает нужные
+панели настроек (`com.apple.settings.PrivacySecurity.extension?...` + legacy fallback),
+показывает честный статус «Нужен перезапуск» при кешировании `CGPreflightListenEventAccess()`
+и включает блок диагностики (`tccutil` / Finder). Без прав — тихая деградация:
+события не читаются/не инжектируются.
 
 Ключевые отличия поведения: на macOS раскладка может быть per-window/per-app
 (см. System Settings) — семантика «сменил окно» сохраняется. Фонетические
@@ -1162,3 +1167,26 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 4. **Версия 1.3.1:** `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift`,
    `SettingsForm.cs`; README обновлены (отмена — `Option`-тап / `Cmd+Z` / хоткей,
    `Backspace` — обычное редактирование).
+
+---
+
+## 23. Ревизия 1.3.2 (macOS): онбординг и разрешения
+
+1. **`Permissions.swift` (`PermissionPanels`, `AppInstallLocation`, `OnboardingAssessment`):**
+   - Исправлен System Settings anchor для «Мониторинга ввода»:
+     `com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent` (вместо
+     нерабочего `Privacy_InputMonitoring`), с fallback на `com.apple.preference.security`.
+   - Классификация расположения бандла (`applications`, `devBuild`, `translocated`,
+     `diskImage`, `other`) и атомарный 1-клик перенос в `/Applications` через
+     `/usr/bin/ditto` со снятием `com.apple.quarantine` и перезапуском с нового пути.
+   - Трёхуровневая оценка права чтения (`granted`, `needsRestart`, `denied`) и безопасный
+     перезапуск (`relaunchApp`) с ожиданием освобождения `flock` по PID перед `open -n`.
+2. **`Engine.swift` + `OnboardingWindow.swift`:**
+   - `Engine.retryTapIfNeeded()` будит `tapRunLoop` без ожидания 10-секундного таймера,
+     как только появляется Accessibility; окно переходит на `.normal` level, убрана
+     неработающая кнопка «Разрешить», добавлен раскрываемый блок диагностики (`Finder` /
+     подтверждаемый сброс `tccutil`).
+3. **Тесты и версия `1.3.2`:**
+   - В `SelfTest` добавлены 5 проверок онбординга; `UITest` расширен флагами
+     `UI_MOVE`, `UI_RESTART`, `UI_TROUBLESHOOT`. Версия обновлена до `1.3.2` в
+     `macos/build.sh`, `SettingsWindow.swift`, `win/src/UI/SettingsForm.cs`, `macos/README.md` и `docs/SPEC.md`.
