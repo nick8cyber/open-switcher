@@ -1,6 +1,6 @@
-# ADR-005: Механика ввода, изоляция отката и потокобезопасность (1.3.0–1.3.1)
+# ADR-005: Механика ввода, изоляция отката, потокобезопасность и фокус UI (1.3.0–1.4.0)
 
-Статус: принято (релиз 1.3.0), обновлено в 1.3.1. Платформы: macOS + Windows.
+Статус: принято (релиз 1.3.0), обновлено в 1.3.1 и 1.4.0. Платформы: macOS + Windows.
 
 ## Контекст
 
@@ -113,27 +113,35 @@
 1. **Защита `ALL_CAPS`-аббревиатур (P0-A, §24.1):** исключение для русского `Shift`-набора
    сужено от 55-тысячного словаря к закрытому белому списку `ruShiftCapsAllowed` из 29 явных слов,
    в проверку EN-гласных добавлена `'y'`, `"дем"`/`"лни"` удалены через `v3Removed`, а в ядро EN добавлены
-   39 бизнес/тех-акронимов (`saas`, `ltv`, `kyb`, `tls`, `llm`, `mcp` и др.). При `CapsLock == true`
+   40 бизнес/тех-акронимов (`saas`, `ltv`, `kyb`, `tls`, `llm`, `mcp` и др.). При `CapsLock == true`
    русский капс по-прежнему не ограничивается.
 2. **Реальный откат по `Cmd+Z` / `Ctrl+Z` (P0-B, §24.2):** мгновенный системный Undo
    (`< 8 с`, `keysSinceUndoPoint == 0`, `!isAutoRepeat`, `undoBlockReason() == nil`) перехватывается
    движком и запускает полный откат (стирание введённого, возврат исходного слова и исходной
    раскладки, запись в `learned.txt`), чтобы `Cmd+Я` в переключённой русской раскладке и
-   половинный откат редактора не ломали текст. На macOS при несовпадении AX-хвоста поповерх `fromCmdZ`
-   синтетический `Cmd+Z` пробрасывается в приложение через приватный источник.
+   половинный откат редактора не ломали текст. На macOS при несовпадении AX-хвоста поверх `fromCmdZ`
+   синтетический `Cmd+Z` пробрасывается в приложение через приватный источник; на Windows после
+   `ReleaseModifiers()` при физически зажатом `Ctrl` и `InjectMode == 0` восстанавливается `KEYDOWN`
+   `Ctrl` внутри `SelfInjectDepth`, чтобы серия `Ctrl+Z, Z` не впечатывала `'z'`/`'я'`.
 3. **Переворот выделения по `Option` в браузерах/Electron (P0-C, §24.3):** `PasswordGuard.selectedText()`
-   игнорирует пустую строку на контейнерном элементе и опрашивает дочерний элемент (`nil` при пустом);
-   `carambaFlip` сначала пробует чистый `Cmd+C` (4 тика = 200 мс) по живому выделению и лишь при
-   отсутствии выделения откатывается к `Option+Shift+Left`; отказ по `liveSel` срабатывает только при
-   непустом trimmed-расхождении (Smart Copy пробел больше не блокирует вставку).
-4. **Потокобезопасное UI API, фокус поповера трея и сохранность точки отката (§24.4):**
-   - Добавлены `LastConversion` (`stateLock` на macOS), публичное управление `learned.txt`
-     (`getRejectedWords` / `addRejectedWord` / `removeRejectedWord` под `learnedLock` с атомарной
-     записью через `ioQueue` / `Defer`), управление исключениями (`isAppExcluded` / `setAppExcluded`),
-     `switchLayoutExplicit` и `resetSettingsToDefaults` (без удаления словаря и исключений).
+   при пустом AX на внешнем контейнере проверяет `childEl`, возвращая `""` при пустом AX-ответе
+   (сохраняя §17 п. 24 `deselectIfOursOnMain`) и `nil` только при отсутствии AX; `carambaFlip`
+   сначала пробует чистый `Cmd+C` (4 тика = 200 мс) по живому выделению, отклоняет line-copy
+   пустого выделения редакторов (`vscode-editor-data` `isFromEmptySelection`, `com.sublimetext.fullLine`,
+   `com.jetbrains.emptySelection`, хвост `\n`/`\r`) и лишь при отсутствии выделения откатывается к
+   `Option+Shift+Left`; отказ по `liveSel` срабатывает только при непустом trimmed-расхождении.
+4. **Потокобезопасное UI API, изоляция тестов, фокус поповера и возврат фокуса (§24.4):**
+   - Добавлены `LastConversion` с отдельными `wordToBan` (без `retroPrefix`) и `canUndo` (`stateLock` на macOS),
+     публичное управление `learned.txt` (`getRejectedWords` / `addRejectedWord` / `removeRejectedWord` под
+     `learnedLock` с атомарной записью через `ioQueue` / `Defer`), управление исключениями (`isAppExcluded` /
+     `setAppExcluded` + снятие всех ключей `proc`/`exec`/`bundle` на macOS), `switchLayoutExplicit` /
+     `GetExternalLayoutLang` и безопасный `resetSettingsToDefaults` (без удаления словаря и исключений).
    - Для кнопок поповера (`↩ Вернуть`, `+ В словарь`) клики по иконке трея / телу поповера
-     (`protectedUiRects` на macOS, `TrayPopupHandle` / `Shell_TrayWnd` на Windows) и фокус поповера
-     не разрушают точку отката внешнего приложения и `_lastExternalProc`; перед откатом движок
-     возвращает фокус в исходное окно (`NSRunningApplication.activate` / `SetForegroundWindow`),
-     проверяет актуальность фокуса (и AX-хвост на macOS) в 30-секундном UI-окне и при провале
-     не портит чужой текст.
+     (`protectedUiRects` под `stateLock` на macOS, `TrayPopupHandle` / `Shell_TrayWnd` /
+     `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland` на Windows), фокус поповера
+     и **обратный возврат фокуса** в `undoApp` / `_undoHwnd` не разрушают точку отката и не перезаписывают
+     `_lastExternalProc` / `_lastExternalHwnd`. Обновление `undone = true` на macOS выполняется на
+     `injectorQueue` строго после прохождения AX-гейта.
+   - Для прогона `SelfTest` добавлена полная изоляция (`SettingsStore.overrideDir` / `OverrideDir` +
+     `installHooks: false, manageAutostart: false`), исключающая перезапись профиля пользователя и снятие
+     автозапуска при сборке.
