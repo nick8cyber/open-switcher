@@ -217,6 +217,11 @@ Backspace-отмены НЕТ (Запрет №7, §3.2): обычный `Backsp
 `undoPending && undoFromAuto && keysSinceUndoPoint == 0`) и мгновенный
 `Cmd+Z`/`Ctrl+Z` без промежуточного ввода (`keysSinceUndoPoint == 0`, ≤ 8 с) —
 все три с плашкой «Отменено: … · больше не исправлять» и кулдауном 5 с.
+v1.4.0: мгновенный `Cmd+Z`/`Ctrl+Z` (< 8 с, `keysSinceUndoPoint == 0`,
+`undoBlockReason() == nil`, `!isAutoRepeat`) не только пишет слово в
+`learned.txt`, но и перехватывается движком с полным откатом текста +
+возвратом исходной раскладки (с пробросом синтетического `Cmd+Z` на macOS
+при несовпадении AX-хвоста, см. §24.2).
 
 ---
 
@@ -286,7 +291,8 @@ function try_convert(word_keys, sep_vk, sep_shift, manual):
  12. scoring: margin 0.22/sens; hard floor −1.35; пол цели EN −0.05,
      RU −0.55; обязательна гласная в цели
  13. acceptedWord пробивает скоринг (цель — только буквы)
- 13а. ALL_CAPS-акронимы (TV, API) → skip, кроме RU-слов без EN-гласных (XNJ).
+ 13а. ALL_CAPS-акронимы (TV, API, LTV, KYB) → skip; русские SHIFT-слова
+      допускаются ТОЛЬКО по закрытому белому списку `ruShiftCapsAllowed` (§24.1).
  13б. домен/файл (только EN-набор): хвост после последней точки ∈ закрытый
      список реальных TLD и расширений (com, ru, io, py, ts, json, md, pdf, …);
      'c.lf' («сюда»), 'k.lb' («люди»), 'ltkf.n' («делают») — НЕ домены.
@@ -717,7 +723,7 @@ ShouldConvert: margin = 0.22/max(0.3, sens); best+RowBoost < cur+margin → no;
   немедленно; авто-замены не заучиваются (таймер удалён); RU→EN — **только в словарную EN-цель** (иначе ошибочная замена русского слова, поправленная руками, а не Break'ом, становилась выученной навсегда и шла в обход ворот — бой 02.10). Форма цели (§5.11, знак только в конце) проверяется и для выученных пар. Откат через Break удаляет из
   accepted и кладёт в rejected.
 - Лимиты: каждый список ≤ 1000 слов (при переполнении обучение молча
-  останавливается); в настройках есть команда «Забыть изученные слова».
+  останавливается); управление отменёнными словами выполняется в разделе настроек «Словарь и программы» (теги-чипы `×` и `+ В словарь`, v1.4.0; метод `forgetAllWords`/`ForgetAllWords` сохраняется в ядре).
 - Файлы: `accepted.txt`, `learned.txt` (слово в строке, lower).
 
 ---
@@ -986,7 +992,7 @@ eh yo vs id ip os ui ux qa ai pr hr js ts py sh db ci cd vm ml dl cv tv pc io re
 Оба списка (v1.3.1) совпадают 1-в-1 в `WordDict.swift` и `WordDict.cs`.
 
 ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs`,
-`DefaultsV`, `Paused`) переживают Save из окна настроек (`applySettingsFromModel`
+`DefaultsV`, `Paused`) переживают мгновенное автосохранение из окна настроек (`applySettingsFromModel` / `ApplyLive`
 собирает снепшот с копией из `engine.s`). Авто-паст через `PasteConvertApps`
 выведен из эксплуатации (см. §20 и `ADR-004`).
 
@@ -1099,6 +1105,12 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
     а хелпер после завершения PID запускает `/usr/bin/tccutil reset All com.openswitcher.app`
     с константным непустым bundle ID и `open -n "$2"`; все 6 проверок онбординга в
     `SelfTest` проходят (`ALL TESTS PASSED`).
+36. (v1.4.0) Защита `ALL_CAPS`-аббревиатур (§24.1): `LTV`, `KYB`, `TLS`, `CRM`, `BCN`, `ARR`, `KPI`, `MVP`, `MCP`, `GPT`, `LLM`, `CTR`, `EBITDA`, `API`, `SQL` при наборе с `Shift` (`caps == false`) и строчные `ltv`, `kyb`, `tls`, `crm` остаются нетронутыми (`WordDict.v3Removed` содержит `"дем"`, `"лни"`, ядро `enSrc`/`EnSrc` содержит 39 бизнес/тех-акронимов), проверка гласных включает `'y'` (`"aeiouy"`), а русские `ALL_CAPS`-слова через `Shift` конвертируются строго по закрытому белому списку `ruShiftCapsAllowed` из 29 слов (`XNJ` → «ЧТО», `YTN` → «НЕТ», `RFR` → «КАК», `NFR` → «ТАК»).
+37. (v1.4.0) Мгновенный `Cmd+Z` (macOS) / `Ctrl+Z` (Windows) при свежей автозамене (< 8 с, `keysSinceUndoPoint == 0`, `!isAutoRepeat`, `undoBlockReason() == nil`) реально откатывает текст, восстанавливает исходную раскладку `undoLayout`/`_undoHkl`, пишет в `learned.txt` и глотает физический `Z`-аккорд; при провале AX-гейта на macOS синтетический `Cmd+Z` пробрасывается в приложение (§24.2).
+38. (v1.4.0) `PasswordGuard.selectedText()` игнорирует пустую строку `""` на внешнем контейнере и проверяет `childEl`; `carambaFlip()` и `selPollTickOnMain()` в браузерах/Electron сначала пробуют чистый `Cmd+C` текущего выделения (без `Option+Shift+Left`) и откатываются к `Option+Shift+Left`, только если буфер за 4 тика (200 мс) не обновился; проверка `liveSel` отказывает только при непустом trimmed-расхождении (§24.3).
+39. (v1.4.0) Публичный потокобезопасный UI API `Engine` (`LastConversion`, `undoRecentFromUi`, `banRecentWordFromUi`, `getRejectedWords`, `addRejectedWord`, `removeRejectedWord`, `isAppExcluded`, `setAppExcluded`, `switchLayoutExplicit`, `resetSettingsToDefaults`, уведомления UI на главном потоке) сохраняет точку отката и отслеживаемое внешнее приложение при открытии/клике по поповеру трея (§24.4).
+40. (v1.4.0) Редизайн UI v2 на обеих платформах (§24.5): компактный поповер/окно меню-бара `308 pt/px` с toggle по левому клику, `⚙`, сегментом `Русская RU / English EN`, карточкой последней замены (`↩ Вернуть`, `+ В словарь`), позитивным тумблером текущей программы и условным баннером разрешений macOS (`!OnboardingAssessment.allReady`); окно настроек `680×520` на 4 вкладки с мгновенным автосохранением (`✓ Сохранено`, без футера `Сбросить/Сохранить` и модалки `isDirty`), тегами-чипами словаря и программ и безопасным сбросом к дефолтам без потери `learned.txt`/`accepted.txt`/`exclusions`.
+41. (v1.4.0) Версия `1.4.0`, новые регрессии `SelfTest` (macOS + Windows C# 5), поддержка `UI_PAGE=popover` и `680×520` в `UITest`, синхронизация `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `ADR-005` (§24.6).
 
 ---
 
@@ -1279,3 +1291,111 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 3. **Версия `1.3.2` и документация:**
    - Версия `1.3.2` в `macos/build.sh` (`CFBundleShortVersionString`), `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` и `win/src/UI/SettingsForm.cs` (строго C# 5 строковый литерал).
    - Актуализированы разделы первого запуска и истории изменений в `README.md` (замена несуществующего «Проверить разрешения» на фактический пункт «Разрешения и диагностика» из `macos/Sources/OpenSwitcherKit/UI/StatusItem.swift`), `macos/README.md` и `docs/SPEC.md`.
+
+---
+
+## 24. Ревизия 1.4.0 (macOS + Windows): P0-хотфиксы движка + редизайн UI v2
+
+### 24.1. P0-A: Защита `ALL_CAPS`-аббревиатур и закрытый белый список RU `Shift`-капса (`WordDict`, `Engine`)
+
+1. **Словари (`macos/Sources/OpenSwitcherKit/Core/WordDict.swift`, `win/src/Core/WordDict.cs`):**
+   - В `v3Removed` / `V3Removed` добавлены `"дем"` и `"лни"` (`["iban", "gemin", "сфе", "dthe", "hert", "ffff", "дем", "лни"]`).
+   - В ядро английского словаря (`enSrc` / `EnSrc`) добавлены 39 бизнес/тех-акронимов (тем самым защищены и их строчные формы вроде `ltv`, `kyb`, `tls`, `crm`):
+     `saas`, `paas`, `iaas`, `b2b`, `b2c`, `ltv`, `cac`, `mrr`, `arr`, `nps`, `ctr`, `cpc`, `cpm`, `cpa`, `cpl`, `roi`, `kpi`, `okr`, `sla`, `nda`, `kyc`, `kyb`, `aml`, `gmv`, `arpu`, `ebitda`, `mvp`, `crm`, `erp`, `cms`, `cdn`, `dns`, `vpn`, `tls`, `tcp`, `udp`, `llm`, `gpt`, `mcp`, `rag`.
+2. **Ворота `isAllCapsAcronym` в `Engine.evaluateWord` / `Engine.EvaluateWord` (`Engine.swift`, `Engine.cs`):**
+   - Проверка гласных латиницы внутри блока `isAllCapsAcronym(word)` использует множество `"aeiouy"` (учитывая `y`, в частности для `KYB`).
+   - Общая проверка `WordDict.hasCore(bestCore, 0)` заменяется **закрытым белым списком** `ruShiftCapsAllowed` (Swift) / `RuShiftCapsAllowed` (C# 5) из 29 частых русских слов, которые реально набираются с зажатым `Shift`:
+     `что`, `нет`, `как`, `кто`, `где`, `все`, `всё`, `так`, `тут`, `там`, `уже`, `еще`, `ещё`, `или`, `пока`, `давай`, `срочно`, `важно`, `стоп`, `хватит`, `ладно`, `точно`, `можно`, `нужно`, `зачем`, `почему`, `когда`, `куда`, `привет`.
+   - Автоконвертация EN→RU слова, удовлетворяющего `isAllCapsAcronym(word)` (`2..5` букв с зажатым `Shift` и `!caps`), разрешается **только** при одновременном выполнении:
+     `!manual && curLang == 1 && word.count >= 3 && bestLang == 0 && !hasEnVowel && d.fuzzy == nil && !curInAnyDict && ruShiftCapsAllowed.contains(bestCore.lowercased())`.
+   - При включённом `CapsLock` (`caps == true`) `isAllCapsAcronym` по-прежнему `false`, поэтому капслок-слова на русском продолжают конвертироваться без ограничений. Запрет №3 (никакого `possibleWord(cur)` на входе) сохранён полностью.
+
+### 24.2. P0-B: Реальный откат по `Cmd+Z` / `Ctrl+Z` сразу после автозамены (`Engine.swift`, `Engine.cs`)
+
+1. **macOS (`Engine.swift`):**
+   - Определение `let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0` переносится **выше** обработчика `Cmd+Z`.
+   - При `!isAutoRepeat && m.cmd && !shift && !m.alt && !m.ctrl && code == KeyCodeMap.ansiCode(ofLatin: "z")`:
+     - Если активно окно свежего авто-отката: `undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 && undoBlockReason() == nil` — вызывается штатный `undoLastConversionOnTap(fromCmdZ: true)` и `tapCallback` возвращает `false` (глотает физический `Cmd+Z`, до инкремента `keysSinceUndoPoint`).
+     - Метод `undoLastConversionOnTap(fromCmdZ: Bool = false, skipLearn: Bool = false)` на ветке AX-несовпадения (`gate.available && !gate.matches`) при `fromCmdZ == true` **не** показывает плашку отказа и **не** теряет нажатие пользователя — вместо этого на `main`/`injectorQueue` отправляется синтетический `TextConverter.sendCombo(keyCode: KeyCodeMap.ansiCode(ofLatin: "z"), mods: HK.CMD)` (с приватным `selfMagic`, проходящий сквозь тап), а при `!fromCmdZ` поведение прежнее («У курсора другой текст — отмена пропущена»).
+   - Во всех остальных случаях (`undoPending == false`, прошло ≥ 8 с, `keysSinceUndoPoint > 0`, повтор клавиши и т.п.) `Cmd+Z` прозрачно уходит в приложение (`return true`), а `autoRejectEligible = false`, `if undoPending { undoTailBroken = true }`.
+2. **Windows (`Engine.cs`):**
+   - В `OnKeyDown` при `vk == 0x5A && ctrl && !shift && !alt && !win`:
+     - Если `_undoPending && _undoFromAuto && _autoRejectEligible && !_undoTailBroken && _keysSinceUndoPoint == 0 && unchecked(Environment.TickCount - _undoTick) < 8000 && UndoBlockReason() == null` — вызывается `UndoLastConversion(false)` (синхронно выставляющий `_undoPending = false`, чтобы удерживаемый автоповтор сразу ушёл в приложение) и возвращается `false` (`SwallowKey`).
+     - В прочих случаях возвращается `true`, а `_autoRejectEligible = false` и при живом `_undoPending` ставится `_undoTailBroken = true`.
+3. Сохраняется Запрет №7: `Backspace`, `Opt+BS`, `Cmd+BS`, `Ctrl+BS` по-прежнему ничего не откатывают и в `learned.txt` не пишут.
+
+### 24.3. P0-C: Переворот выделенного текста по `Option` в браузерах и Electron (`PasswordGuard.swift`, `Engine.swift`)
+
+1. **`PasswordGuard.selectedText()` (`macos/Sources/OpenSwitcherKit/Core/PasswordGuard.swift`):**
+   - Значение `kAXSelectedTextAttribute` на внешнем `axEl` возвращается **только при `!s.isEmpty`** (пустая строка `""` от контейнерного элемента Chromium/Electron не подавляет проверку дочернего элемента).
+   - Если `axEl` вернул пустую строку или ошибку, проверяется фокусный/дочерний элемент `childEl`, и `cs` возвращается **только при `!cs.isEmpty`**. Иначе возвращается `nil`.
+2. **`Engine.carambaFlip()` и `Engine.beginFixSelection(fromFixWord:fallbackSelectLeft:)` (`Engine.swift`):**
+   - Если `undoPending` недоступен, `buf` пуст, `PasswordGuard.selectedText()` вернул `nil`, и отсутствует свежее нетронутое `lastWord` (`< 10 с`, `lastWordApp == fgApp`, `lastBsAt <= lastWordAt`, и `lastWordSepKey != 0 || keysSinceUndoPoint == 0`), вместо немедленного `Option+Shift+Left` вызывается `beginFixSelection(fromFixWord: false, fallbackSelectLeft: true)`.
+   - Внутри `selPollTickOnMain()` при `selPhase == 1`:
+     - Пока `selFallbackSelectLeft == true`, ждём до `4` тиков (`200 мс`) обновления буфера обмена (`seqChanged && !text.isEmpty`).
+     - Если за 4 тика буфер по `Cmd+C` не изменился (выделения действительно не было): проверяем `currentInputSeq == selStartInputSeq` (если юзер успел нажать клавишу или мышь — прерываем флоу и восстанавливаем буфер), иначе переводим состояние в `selFallbackSelectLeft = false`, `selFromFixWord = true`, `selPhase = 0`, `selTries = 0`, `selBaseSeq = curSeq`, посылаем `Option+Shift+Left` (`0x7B`, `HK.ALT | HK.SHIFT`) и перезапускаем `selTimer`.
+   - При проверке живого AX-выделения перед вставкой в `selPollTickOnMain()` отказ «Выделение изменилось — конвертация отменена» разрешён **только** если `liveSel` после `trimmingCharacters(in: .whitespacesAndNewlines)` **непустой** и не равен `text.trimmingCharacters(in: .whitespacesAndNewlines)` (пустой AX или хвостовой пробел Smart Copy/Paste не блокирует вставку, пока `currentInputSeq == selStartInputSeq`).
+   - Успешная конвертация выделения длиной до 60 символов (без переносов строки) также обновляет `lastConversion` для отображения в поповере.
+
+### 24.4. Публичный потокобезопасный UI API движка и сохранение фокуса/отката для поповера (`Engine.swift`, `Engine.cs`)
+
+1. **Модель последней замены:**
+   - macOS (`Engine.swift`): `public struct LastConversion: Equatable` с полями `from: String`, `to: String`, `at: Date`, `wasAuto: Bool`, `var undone: Bool`, `var addedToStopList: Bool`. Поле `_lastConversion: LastConversion?` защищено `stateLock`; публичное вычисляемое свойство `public var lastConversion: LastConversion?`.
+   - Windows (`Engine.cs`): `public sealed class LastConversion` со свойствами `From`, `To`, `At`, `WasAuto`, `Undone`, `AddedToStopList` и публичным свойством `public LastConversion LastConversion { get; private set; }`.
+   - Обновляется в точках успешной конвертации слова (`tryConvertWord` / `forceConvertWord`, а также однострочного выделения `<= 60` символов в `selPollTickOnMain` / `SelPollTick`) и мутируется при откате/добавлении в стоп-лист.
+2. **Публичные методы и свойства `Engine` (симметрично macOS / Windows C# 5):**
+   - Внешнее приложение для карточки в поповере и списка исключений:
+     - macOS: `lastExternalAppName: String` (ключ для `exclusions`, как в `isExcludedHere`), `lastExternalAppDisplayName: String` (человеческое `localizedName` без `.app`), `lastExternalAppPid: pid_t`, `lastExternalAppBundleId: String`, `isAppExcluded(_ idOrName: String) -> Bool`, `setAppExcluded(_ idOrName: String, excluded: Bool)`, `isLastExternalAppExcluded() -> Bool`, `toggleLastExternalAppExclusion() -> Bool`. В `syncForegroundFromWorkspace()` при `!isOwn` сохраняются все четыре поля под `stateLock` (`_fgProc == p || _fgExec == p || _fgBundle == p`).
+     - Windows: `TrayPopupHandle: IntPtr` рядом с `UiFormHandle`; `_lastExternalProc` обновляется в `UpdateForeground()` **только** когда `!IsOwnHwnd(_fgHwnd) && !string.IsNullOrEmpty(_fgProc)`, где `IsOwnHwnd` распознаёт `UiFormHandle` и `TrayPopupHandle` (плюс PID текущего процесса). Публичные свойства/методы: `LastExternalAppName: string`, `IsAppExcluded(string procName) -> bool`, `SetAppExcluded(string procName, bool excluded)`, `IsLastExternalAppExcluded() -> bool`, `ToggleLastExternalAppExclusion() -> bool`.
+   - Действия карточки последней замены:
+     - `undoRecentFromUi()` / `UndoRecentFromUi()`: UI предварительно закрывает поповер/окно трея.
+       - macOS: если `undoPending` живо и окно не старше 30 с (`maxAge: 30.0` для UI-пути) и `!undoTailBroken`, реактивирует целевое приложение `undoApp` через `NSRunningApplication(processIdentifier: undoApp)?.activate(options: .activateIgnoringOtherApps)`, через `~70 мс` на `main` (затем на `tapThread`) проверяет `undoBlockReason(maxAge: 30.0) == nil` и вызывает `undoLastConversionOnTap(fromCmdZ: false, skipLearn: true)`, помечая `lastConversion?.undone = true` (без записи в `learned.txt`). Если точка отката недействительна/протухла/сбита AX-гейтом — показывает плашку `"Нельзя вернуть: текст или окно изменились"` без изменения текста и без записи в `learned.txt`.
+       - Windows: после `TrayPopupForm.Hide()` активирует `Native.SetForegroundWindow(_undoHwnd)` (если `_undoPending && _undoHwnd != IntPtr.Zero`), через `~70 мс` однократный WinForms-таймер проверяет `UndoBlockReason(30000) == null` и вызывает `UndoLastConversion(skipLearn: true)`, помечая `LastConversion.Undone = true`; при блокировке/уходе в третье окно показывает `"Нельзя вернуть: текст или окно изменились"`.
+     - `banRecentWordFromUi()` / `BanRecentWordFromUi()`:
+       - **Всегда** добавляет `from.lowercased()` (macOS) / `From.ToLowerInvariant()` (Windows) в `rejected` (`learned.txt`, с удалением из `accepted`), выставляет `lastConversion.addedToStopList = true` и нотифицирует UI (`os.stateChanged` / `StateChanged`), **даже если окно или текст уже изменились и откат текста невозможен**.
+       - Если на момент вызова точка отката ещё действительна (см. `undoRecentFromUi` с `maxAge: 30.0`), дополнительно откатывает текст и раскладку с возвратом фокуса и выставляет `lastConversion.undone = true` (без повторной записи дубля в `learned.txt`).
+   - Личный стоп-словарь (`learned.txt`):
+     - `getRejectedWords() -> [String]` / `GetRejectedWords() -> List<string>` (отсортированная копия `rejected` без удержания блокировки вне метода),
+     - `addRejectedWord(_ word: String)` / `AddRejectedWord(string word)` (trim + lowercase, игнор пустых; добавление под `learnedLock` в `rejected`, удаление из `accepted`, атомарная перезапись `learned.txt` и `accepted.txt` через `ioQueue` / `Defer`, нотификация UI),
+     - `removeRejectedWord(_ word: String)` / `RemoveRejectedWord(string word)` (trim + lowercase; удаление из `rejected`, атомарная перезапись `learned.txt` через `ioQueue` / `Defer`, нотификация UI).
+   - Переключение раскладки и безопасный сброс:
+     - `switchLayoutExplicit(_ lang: Int)` / `SwitchLayoutExplicit(int lang)`: явное переключение на РУС (`0`) или ENG (`1`) с возвратом/сохранением целевого внешнего окна, без обнуления `_lastExternal*`, с нотификацией UI.
+     - `resetSettingsToDefaults()` / `ResetSettingsToDefaults()`: сбрасывает переключатели, чувствительность, горячие клавиши, тему, `showPopup`, `restoreClipboard`, `devLog`, `startWithSystem` / `StartWithWindows` (включая `Autostart` / `Program.SetAutostart`) к заводским дефолтам и немедленно сохраняет в `settings.ini`, **не стирая** `learned.txt` (`rejected`), `accepted.txt` и `exclusions` (сохраняя также `defaultsV` / `DefaultsV`).
+   - Уведомления UI: macOS публикует `Notification.Name("os.stateChanged")` строго на `DispatchQueue.main` (дополнительно к совместимому `"os.paused"`); Windows вызывает событие `public event Action StateChanged` на UI-потоке.
+3. **Защита отката от клика по собственной иконке трея и телу поповера:**
+   - macOS (`StatusItem.swift` + `Engine.swift`): `StatusItemService` передаёт в `engine.setProtectedUiRects([CGRect])` экранные CG-координаты кнопки меню-бара и открытого `NSPopover`. В `Engine.onMouseDown()` клик внутри `protectedUiRects` не увеличивает `keysSinceUndoPoint` и не выставляет `undoTailBroken = true`; в `foregroundChanged()` переход на собственное окно (`fgIsOwnApp == true`) сбрасывает вводной буфер/gap без уничтожения `undoPending` внешнего приложения (а реальное переключение на стороннее окно или клик мимо поповера сбрасывает его как прежде).
+   - Windows (`Engine.cs`): в `MouseProc` клик внутри `TrayPopupHandle` или в системной области трея (`Shell_TrayWnd` / `NotifyIconOverflowWindow`, через `GetAncestor(WindowFromPoint(pt), GA_ROOT)` + `GetClassName`) не взводит `_undoTailBroken = true` и не инкрементирует `_keysSinceUndoPoint`; в `WinEventProcHandler` / `UpdateForeground()` переход фокуса в `TrayPopupHandle` не сбрасывает `_undoPending` и `_lastExternalProc` (но в `UndoRecentFromUi` перед инжекцией всё равно требуется возврат фокуса в `_undoHwnd`).
+
+### 24.5. Полный редизайн UI v2 (`StatusItem.swift`, `SettingsWindow.swift`, `TrayService.cs`, `TrayPopupForm.cs`, `SettingsForm.cs`, `Controls.cs`, `UiTheme`, `UITest`)
+
+1. **Малое выпадающее окно меню-бара / трея (`308 pt` macOS / `308 px` с DPI на Windows):**
+   - **Поведение кликов по иконке:** левый клик работает как toggle (открывает / закрывает `NSPopover` с `behavior = .transient` на macOS; на Windows открывает / закрывает безрамочную `TrayPopupForm` по `Deactivate` + антидребезг 200 мс на повторный левый клик); правый клик открывает компактное контекстное меню (`Настройки…`, на macOS `Разрешения и диагностика…`, разделитель, `Выключить OpenSwitcher`; на Windows дополнительно `Пауза / Продолжить`).
+   - **Ровно 4 блока, без нижнего подвала и без кнопки выхода в поповере:**
+     1) **Шапка:** слева цветной squircle-значок `⇄` + **OpenSwitcher** + точка и текст статуса (`Работает` зелёный / `На паузе` янтарный); справа главный тумблер активности + кнопка-шестерёнка `⚙` (закрывает поповер и открывает настройки, тултип `Открыть настройки`).
+     2) **Сегмент раскладки (Apple Control Center pill):** `[ Русская  RU | English  EN ]` без лишнего заголовка и без синей обводки активной плашки; отображает живую раскладку и переключает в 1 клик (`switchLayoutExplicit`).
+     3) **Карточка последней замены:** при наличии `lastConversion` показывает `<from> → <to>` и время (`только что` / `N мин назад`) + две пилюли в ряд **`↩ Вернуть`** (`undoRecentFromUi`) и **`+ В словарь`** (`banRecentWordFromUi`, после добавления меняется на `✓ В словаре`); иначе спокойная строка `Последних замен пока нет`.
+     4) **Карточка текущей открытой программы:** иконка последнего внешнего приложения + заголовок **«Автозамена в „<ИмяПрограммы>“»** + подпись `Сейчас открыто это окно` (при выключении `Отключено для этой программы`) + позитивный тумблер (`ON` = автозамена включена, `OFF` = добавлено в `exclusions`).
+     - *(Только macOS, условно)* Компактная плашка предупреждения `Нужны системные разрешения →` показывается строго при `!OnboardingAssessment.evaluate(location: AppInstallLocation.current(), accessibilityGranted: perms.accessibility, listenGranted: Permissions.listenEventGranted(), tapAlive: perms.tap).allReady` и открывает `OnboardingWindowController`.
+   - Windows `Program.OnThemeChanged()` обновляет как `SettingsForm`, так и открытый `TrayPopupForm`.
+2. **Окно настроек (`680×520`, минимум `660×480`, сайдбар `180 pt/px`, 4 вкладки, без футера `Сохранить/Сбросить`):**
+   - **Мгновенное автосохранение:** удалены кнопки `Сбросить`/`Сохранить`, флаг `isDirty`, модальный вопрос *«Закрыть без сохранения?»*; `Esc` (вне активного захвата хоткея) закрывает окно сразу без диалога. Каждая правка сразу применяется к `Engine` и пишется в `settings.ini` **с сохранением всех скрытых INI-ключей** (`minWordLen`, `spaceDedupMs`, `tapMinMs`, `pasteConvertApps`, `defaultsV`, Windows `InputMode`), кратко показывая `✓ Сохранено` (`~1.5 с`) в правом верхнем углу.
+   - Старый градиентный `StatusHero` и старый 5-вкладочный сайдбар удалены; внизу сайдбара выводится спокойная подпись `Версия 1.4.0`.
+   - Все `ChoiceSeg` оформлены как приподнятая таблетка с мягкой тенью (без синей рамки вокруг выбранного варианта).
+   - **4 вкладки и их содержимое:**
+     1) **Основное:** 4 переключателя/сегмента человеческим языком (`Автоматически исправлять раскладку`, `Исправлять перед отправкой по Enter`, `Не трогать первое слово после смены языка`, `Чувствительность`: `[ Точно | Баланс | Максимум ]` с живой подсказкой, `Показывать подсказку у курсора`) + карточка **Проверить работу** с полем ввода (`sandboxFocused` / `SandboxHandle`).
+     2) **Клавиши:** карточка переворота и вставки (на macOS `Быстрый переворот клавишей Option (⌥)`, на обеих платформах `Перевернуть последнее слово`, `Перевернуть выделенный текст`, `Отменить автозамену`, на macOS `Вставить текст без форматирования` — каждый хоткей с кейкапом и кнопкой `×` очистки) + карточка `Быстрое переключение языка` (`Включить Русский`, `Включить English`, `Поставить на паузу / возобновить`) + свёрнутый блок `Дополнительные жесты Shift` (`Двойное нажатие Shift меняет язык` с понятной подсказкой, если занят одиночный Shift, на macOS + `Левый и правый Shift вместе — пауза`).
+     3) **Словарь и программы:** секция **Слова-исключения (никогда не исправляются)** с тегами-чипами из `getRejectedWords()` + `×`, пустым состоянием и строкой добавления `+ В словарь`; секция **Программы, где автозамена выключена** с тегами-чипами из `exclusions` + `×`, кнопкой `+ Добавить «<АктивноеПриложение>»` и (на macOS через `NSOpenPanel` в `/Applications`, на Windows через `OpenFileDialog`) выбором программы вручную. Никакого открытия сырых `.txt` в внешнем редакторе.
+     4) **Система:** `Оформление` (`[ Авто | Светлое | Тёмное ]`), `Запускать при входе в систему`, `Сохранять буфер обмена`, *(Windows)* `Совместимость с антивирусами` (`InputMode = 1` / `0`), *(macOS)* `Системные разрешения macOS` со статусом из `OnboardingAssessment` и кнопкой `Проверить`, `Подробный отчёт для диагностики` (`devLog`) + кнопка `Открыть журнал` при активном тумблере. Внизу под карточкой: слева `Вернуть заводские настройки…` → встроенное подтверждение `Подтвердить сброс` / `Отмена` (`resetSettingsToDefaults()`, без очистки личного словаря и исключений программ!), справа красное действие `Выключить OpenSwitcher`.
+   - `StatusItemService` сохраняет публичные сигнатуры `initItem()`, `updateTooltip()`, `showSettings()` для `macos/Sources/OpenSwitcher/main.swift`.
+
+### 24.6. Тестирование, документация и версия `1.4.0`
+
+1. **`SelfTest` (`macos/Sources/OpenSwitcherKit/SelfTest.swift`, `win/src/SelfTest.cs`):**
+   - Добавлены регрессионные проверки P0-A (`LTV`, `ltv`, `KYB`, `kyb`, `TLS`, `CRM`, `BCN`, `ARR`, `KPI`, `MVP`, `MCP`, `GPT`, `LLM`, `CTR`, `EBITDA`, `API`, `SQL` → `keep`; `XNJ` → `ЧТО`, `YTN` → `НЕТ`, `RFR` → `КАК`, `NFR` → `ТАК` → конвертируются; `"дем"`/`"лни"` удалены из ядра RU; ключевые из 39 акронимов присутствуют в ядре EN).
+   - Добавлены юнит-проверки API личного стоп-словаря (`addRejectedWord` / `getRejectedWords` / `removeRejectedWord`), `isAppExcluded` / `setAppExcluded`, а также того, что `resetSettingsToDefaults` сбрасывает переключатели/тему, сохраняя `exclusions` и `rejected`.
+2. **`UITest` (`macos/Sources/UITest/main.swift`):**
+   - Размер окна настроек по умолчанию `680×520`; добавлен режим `UI_PAGE=popover` (`308×440`, опциональные `UI_HEIGHT`, `UI_DEMO_CONV=1`, `UI_PAUSED=1`, `UI_PERMS_BANNER=1`) для рендера `StatusPopoverView` на обеих темах.
+3. **Версия `1.4.0` и документация:**
+   - Версия `1.4.0` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `SettingsForm.cs`.
+   - Синхронно обновлены `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `docs/adr/ADR-005-input-injection-undo-and-concurrency.md`.
+   - Все `.cs` файлы в `win/src/**/*.cs` соблюдают строгий C# 5 (без `$""`, `?.`, `?[]`, `nameof`, `out var`, expression-bodied членов и конфликта имён `CS0136`).
