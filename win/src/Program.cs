@@ -123,14 +123,21 @@ namespace OpenSwitcher
             }
         }
 
+        /// <summary>Смена темы: перекрашиваются окно настроек, открытое окно трея и меню трея.</summary>
         private static void OnThemeChanged()
         {
-            foreach (Form f in Application.OpenForms)
+            var forms = new System.Collections.Generic.List<Form>();
+            foreach (Form f in Application.OpenForms) forms.Add(f);
+            foreach (Form f in forms)
             {
+                if (f.IsDisposed) continue;
                 var s = f as OpenSwitcher.UI.SettingsForm;
-                if (s != null) s.ApplyTheme();
-                else f.Invalidate(true);
+                if (s != null) { s.ApplyTheme(); continue; }
+                var popup = f as OpenSwitcher.UI.TrayPopupForm;
+                if (popup != null) { popup.ApplyTheme(); continue; }
+                f.Invalidate(true);
             }
+            if (Tray != null) Tray.ApplyTheme();
         }
 
         public static void SetAutostart(bool on)
