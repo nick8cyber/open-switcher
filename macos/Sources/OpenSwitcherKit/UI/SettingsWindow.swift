@@ -1,18 +1,24 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Окно настроек (порт SettingsForm.cs): безрамочное окно, сайдбар + страницы,
-/// градиентный статус-герой, карточки, футер «Сбросить / Сохранить».
+/// Окно настроек UI v2 (§24.5 п.2): 680×520 (минимум 660×480), сайдбар 180 pt
+/// на 4 вкладки, мгновенное автосохранение с индикатором «✓ Сохранено».
+/// Без футера «Сбросить / Сохранить», без isDirty и без модалки при закрытии.
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let engine: Engine
     private let uiModel: SettingsUiModel = SettingsUiModel()
+    private var keyMonitor: Any?
     public var onClose: (() -> Void)?
+
+    public static let defaultSize = NSSize(width: 680, height: 520)
+    public static let minSize = NSSize(width: 660, height: 480)
 
     public init(engine: Engine) {
         self.engine = engine
         let m = uiModel
-        let contentRect = NSRect(x: 0, y: 0, width: 880, height: 660)
-        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        let contentRect = NSRect(origin: .zero, size: Self.defaultSize)
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let window = NSWindow(contentRect: contentRect, styleMask: style,
                               backing: .buffered, defer: false)
         window.title = "OpenSwitcher"
@@ -20,17 +26,19 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
         window.backgroundColor = .clear
-        window.center()
+        window.contentMinSize = Self.minSize
         super.init(window: window)
         window.delegate = self
-        m.load(engine.s)
+        m.attach(engine)
         let vc = NSHostingController(rootView: SettingsRoot(engine: engine, model: m))
         vc.sizingOptions = [] // иначе hosting controller жмёт окно к fitting-минимуму
-        // sizingOptions=[] отключает автосообщение размера — задаём явно
-        vc.preferredContentSize = NSSize(width: 880, height: 660)
+        vc.preferredContentSize = Self.defaultSize
         self.contentViewController = vc
         vc.view.wantsLayer = true
+        window.setContentSize(Self.defaultSize)
+        window.center()
         engine.uiSettingsActive = true
+        installEscMonitor()
     }
 
     public required init?(coder: NSCoder) { fatalError() }
@@ -42,65 +50,32 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
         NSApp.activate(ignoringOtherApps: true)
         engine.uiSettingsActive = true
+        uiModel.reload()
     }
 
-    /// Esc закрывает окно (порт OnKeyDown SettingsForm.cs:490-501, там KeyPreview=true).
-    /// performKey(with:) вызывается окном ДО диспетчеризации keyDown first responder'у:
-    /// во время захвата хоткея отдаём событие вниз — его съест HotkeyNsView.keyDown
-    /// (отмена захвата, как сейчас), в остальных случаях закрываем — dirty-guard
-    /// в windowShouldClose сработает сам.
-    public func performKey(with event: NSEvent) -> Bool {
-        guard event.keyCode == 53 else { return false } // только Esc
-        if let hk = window?.firstResponder as? HotkeyBox.HotkeyNsView, hk.capturing {
-            return false // захват активен — Esc пойдёт в keyDown и отменит захват
+    /// Esc (вне активного захвата хоткея) закрывает окно сразу, без диалога.
+    /// Локальный монитор ловит Esc и из текстовых полей (field editor его не отдаёт
+    /// по цепочке респондеров); во время захвата хоткея событие уходит в
+    /// HotkeyNsView.keyDown и отменяет захват.
+    private func installEscMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self = self, let w = self.window, ev.window === w, ev.keyCode == 53 else { return ev }
+            if let hk = w.firstResponder as? HotkeyBox.HotkeyNsView, hk.capturing { return ev }
+            w.close()
+            return nil
         }
-        window?.performClose(nil)
-        return true
-    }
-
-    /// dirty-guard (порт OnFormClosing SettingsForm.cs): несохранённые правки —
-    /// спрашиваем; «Отмена» возвращает false и окно не закрывается вовсе
-    /// (windowWillClose так не умеет — окно уже не остановить).
-    public func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if uiModel.isDirty {
-            let alert = NSAlert()
-            alert.messageText = "Закрыть без сохранения?"
-            alert.informativeText = "Настройки были изменены, но не сохранены."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Сохранить")
-            alert.addButton(withTitle: "Не сохранять")
-            alert.addButton(withTitle: "Отмена")
-            let resp = alert.runModal()
-            switch resp {
-            case .alertFirstButtonReturn:
-                guard applySettingsFromModel(engine: engine, model: uiModel) else {
-                    showSettingsSaveError()
-                    return false
-                }
-            case .alertThirdButtonReturn:
-                return false
-            default:
-                // «Не сохранять» — откатываем превью темы обратно к сохранённому режиму
-                UiTheme.shared.applyMode(engine.s.themeMode)
-                ThemeEnv.shared.refresh()
-            }
-        }
-        return true
     }
 
     public func windowWillClose(_ notification: Notification) {
+        uiModel.flushSave()
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
         engine.uiSettingsActive = false
         engine.sandboxFocused = false
         // окно закрывается — освобождаем ссылку в статус-айтеме через замыкание
         onClose?()
-    }
-
-    private func showSettingsSaveError() {
-        let alert = NSAlert()
-        alert.messageText = "Не удалось сохранить настройки"
-        alert.informativeText = "Проверьте доступ к папке Application Support и попробуйте снова."
-        alert.alertStyle = .warning
-        alert.runModal()
     }
 }
 
@@ -133,6 +108,12 @@ public struct ThemeColors {
     var danger: Color { Color(nsColor: UiTheme.shared.danger) }
     var trackOff: Color { Color(nsColor: UiTheme.shared.trackOff) }
     var rowHover: Color { Color(nsColor: UiTheme.shared.rowHover) }
+    var segTrack: Color { Color(nsColor: UiTheme.shared.segTrack) }
+    var segThumb: Color { Color(nsColor: UiTheme.shared.segThumb) }
+    var segShadow: Color { Color(nsColor: UiTheme.shared.segShadow) }
+    var popoverBg: Color { Color(nsColor: UiTheme.shared.popoverBg) }
+    var popoverCard: Color { Color(nsColor: UiTheme.shared.popoverCard) }
+    var warnSoft: Color { Color(nsColor: UiTheme.shared.warnSoft) }
 }
 
 public final class ThemeEnv: ObservableObject {
@@ -146,76 +127,89 @@ public struct SettingsRoot: View {
     @ObservedObject private var theme = ThemeEnv.shared
     @State private var page = 0
     @ObservedObject var model: SettingsUiModel
+
+    static let pages = ["Основное", "Клавиши", "Словарь и программы", "Система"]
+
     public init(engine: Engine, initialPage: Int = 0) {
         self.engine = engine
-        _page = State(initialValue: initialPage)
+        _page = State(initialValue: max(0, min(initialPage, Self.pages.count - 1)))
         let m = SettingsUiModel()
-        m.load(engine.s)
+        m.attach(engine)
         _model = ObservedObject(wrappedValue: m)
     }
     public init(engine: Engine, model: SettingsUiModel, initialPage: Int = 0) {
         self.engine = engine
-        _page = State(initialValue: initialPage)
+        _page = State(initialValue: max(0, min(initialPage, Self.pages.count - 1)))
         _model = ObservedObject(wrappedValue: model)
     }
 
     public var body: some View {
         let t = theme.t
-        VStack(spacing: 0) {
-            TitleBar()
-            HStack(spacing: 0) {
-                Sidebar(page: $page)
-                    .frame(width: 208)
-                Rectangle().fill(t.cardBorder).frame(width: 1)
-                VStack(spacing: 0) {
-                    // герой вне скролла: статус всегда виден (раунд 5, дизайн-аудит)
-                    StatusHero(engine: engine)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 4)
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            Group {
-                                switch page {
-                                case 0: MainPage(engine: engine, model: model)
-                                case 1: KeysPage(engine: engine, model: model)
-                                case 2: LookPage(engine: engine, model: model)
-                                case 3: SystemPage(engine: engine, model: model)
-                                default: ExclusionsPage(engine: engine, model: model)
-                                }
-                            }
+        HStack(spacing: 0) {
+            Sidebar(page: $page)
+                .frame(width: 180)
+            Rectangle().fill(t.cardBorder).frame(width: 1)
+            VStack(spacing: 0) {
+                HStack(alignment: .center) {
+                    Text(Self.pages[page])
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(t.text)
+                    Spacer()
+                    SaveIndicator(state: model.saveState)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 10)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch page {
+                        case 0: MainPage(engine: engine, model: model)
+                        case 1: KeysPage(engine: engine, model: model)
+                        case 2: DictionaryPage(engine: engine, model: model)
+                        default: SystemPage(engine: engine, model: model)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 16)
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
                 }
             }
-            Rectangle().fill(t.cardBorder).frame(height: 1)
-            Footer(engine: engine, model: model)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(t.bg)
         }
-        .background(t.bg)
-        .frame(minWidth: 880, minHeight: 620)
-        .onAppear { model.load(engine.s) }
+        .ignoresSafeArea(.container, edges: .top) // fullSizeContentView: сайдбар под светофорами
+        .frame(minWidth: SettingsWindowController.minSize.width,
+               minHeight: SettingsWindowController.minSize.height)
+        .onAppear { model.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("os.stateChanged"))) { _ in
+            model.reload()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("os.paused"))) { _ in
+            model.reload()
+        }
     }
 }
 
-struct TitleBar: View {
+/// «✓ Сохранено» (~1.5 с) в правом верхнем углу.
+struct SaveIndicator: View {
+    let state: SettingsUiModel.SaveState
     @ObservedObject private var theme = ThemeEnv.shared
+
     var body: some View {
         let t = theme.t
-        HStack(spacing: 10) {
-            AppIconView()
-                .frame(width: 22, height: 22)
-            Text("OpenSwitcher")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(t.text)
-            Spacer()
+        Group {
+            switch state {
+            case .saved:
+                Text("✓ Сохранено")
+                    .foregroundColor(t.ok)
+            case .failed:
+                Text("Не удалось сохранить")
+                    .foregroundColor(t.danger)
+            case .idle:
+                Text(" ")
+            }
         }
-        .padding(.leading, 76)   // зона светофоров macOS (~70pt)
-        .padding(.trailing, 16)
-        .padding(.vertical, 12)
-        .background(t.bg)
+        .font(.system(size: 11.5, weight: .medium))
+        .animation(.easeInOut(duration: 0.2), value: state)
     }
 }
 
@@ -233,28 +227,41 @@ struct Sidebar: View {
     @Binding var page: Int
     @ObservedObject private var theme = ThemeEnv.shared
 
-    static let pages = ["Основное", "Горячие клавиши", "Внешний вид", "Система", "Исключения"]
-    static let glyphs = ["fix", "keys", "look", "sys", "block"]
+    static let symbols = ["slider.horizontal.3", "keyboard", "text.book.closed", "gearshape"]
 
     var body: some View {
         let t = theme.t
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(0..<Self.pages.count, id: \.self) { i in
-                SidebarRow(title: Self.pages[i], glyph: Self.glyphs[i], selected: page == i) {
+            HStack(spacing: 8) {
+                AppIconView().frame(width: 20, height: 20)
+                Text("OpenSwitcher")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(t.text)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 12)
+            ForEach(0..<SettingsRoot.pages.count, id: \.self) { i in
+                SidebarRow(title: SettingsRoot.pages[i], symbol: Self.symbols[i], selected: page == i) {
                     page = i
                 }
             }
             Spacer()
+            Text("Версия 1.4.0")
+                .font(.system(size: 10.5))
+                .foregroundColor(t.dim)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 14)
         }
-        .padding(.top, 8)
-        .padding(.horizontal, 8) // «плавающая» пилюля, как ItemRect в оригинале
+        .padding(.top, 44) // зона светофоров macOS
+        .padding(.horizontal, 6)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(t.sidebarBg)
     }
 }
 
 struct SidebarRow: View {
     let title: String
-    let glyph: String
+    let symbol: String
     let selected: Bool
     let action: () -> Void
     @ObservedObject private var theme = ThemeEnv.shared
@@ -263,146 +270,26 @@ struct SidebarRow: View {
     var body: some View {
         let t = theme.t
         Button(action: action) {
-            HStack(spacing: 10) {
-                GlyphView(name: glyph, selected: selected)
-                    .frame(width: 18, height: 18)
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(selected ? t.accent : t.dim)
+                    .frame(width: 17)
                 Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                Spacer()
+                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8)
                 .fill(selected ? t.accentSoft : (hover ? t.rowHover : .clear)))
             .foregroundColor(selected ? t.text : t.dim)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-    }
-}
-
-/// Векторные пиктограммы (порт Glyphs.cs: fix/keys/look/block/sys).
-struct GlyphView: NSViewRepresentable {
-    let name: String
-    var selected: Bool = false
-    @ObservedObject private var theme = ThemeEnv.shared
-
-    func makeNSView(context: Context) -> GlyphNsView {
-        GlyphNsView()
-    }
-    func updateNSView(_ nsView: GlyphNsView, context: Context) {
-        nsView.name = name
-        nsView.color = selected ? UiTheme.shared.accent : UiTheme.shared.dim
-        nsView.needsDisplay = true
-    }
-
-    final class GlyphNsView: NSView {
-        var name = "fix"
-        var color: NSColor = .controlAccentColor
-        override func draw(_ dirtyRect: NSRect) {
-            let cx = bounds.midX, cy = bounds.midY
-            let rad = min(bounds.width, bounds.height) / 2 - 1
-            guard rad > 0 else { return }
-            let ctx = NSGraphicsContext.current?.cgContext
-            ctx?.setStrokeColor(color.cgColor)
-            ctx?.setFillColor(color.cgColor)
-            ctx?.setLineWidth(1.4)
-            ctx?.setLineCap(.round)
-            switch name {
-            case "fix":
-                ctx?.strokeEllipse(in: CGRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2))
-                ctx?.strokePath(); ctx?.beginPath()
-                ctx?.move(to: CGPoint(x: cx - rad, y: cy))
-                ctx?.addLine(to: CGPoint(x: cx + rad, y: cy))
-                ctx?.addLine(to: CGPoint(x: cx + rad - 4, y: cy + 4))
-                ctx?.strokePath()
-            case "keys":
-                let body = CGRect(x: cx - rad, y: cy - rad + 2, width: rad * 2, height: rad * 2 - 4)
-                let path = NSBezierPath(roundedRect: body, xRadius: 4, yRadius: 4)
-                path.stroke()
-                ctx?.move(to: CGPoint(x: cx - rad + 4, y: cy - rad + 6))
-                ctx?.addLine(to: CGPoint(x: cx + rad - 4, y: cy - rad + 6))
-                ctx?.strokePath()
-            case "look":
-                ctx?.strokeEllipse(in: CGRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2))
-                ctx?.fill(CGRect(x: cx - rad, y: cy, width: rad * 2, height: rad))
-            case "block":
-                ctx?.strokeEllipse(in: CGRect(x: cx - rad, y: cy - rad, width: rad * 2, height: rad * 2))
-                let d = rad * 0.707
-                ctx?.move(to: CGPoint(x: cx - d, y: cy - d))
-                ctx?.addLine(to: CGPoint(x: cx + d, y: cy + d))
-                ctx?.strokePath()
-            case "sys":
-                let r0 = rad - 4
-                ctx?.strokeEllipse(in: CGRect(x: cx - r0, y: cy - r0, width: r0 * 2, height: r0 * 2))
-                for a in 0..<8 {
-                    let ang = Double(a) * .pi / 4
-                    ctx?.move(to: CGPoint(x: cx + r0 * Foundation.cos(ang), y: cy + r0 * Foundation.sin(ang)))
-                    ctx?.addLine(to: CGPoint(x: cx + rad * Foundation.cos(ang), y: cy + rad * Foundation.sin(ang)))
-                }
-                ctx?.strokePath()
-            default: break
-            }
-        }
-    }
-}
-
-struct StatusHero: View {
-    let engine: Engine
-    @ObservedObject private var theme = ThemeEnv.shared
-    @State private var paused = false
-    @State private var hover = false
-
-    var body: some View {
-        let t = theme.t
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(0.22))
-                    .frame(width: 36, height: 36)
-                Image(systemName: paused ? "pause.fill" : "arrow.left.arrow.right")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(paused ? "На паузе" : "Работает")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.white)
-                Text(paused ? "Автоисправление отключено" : "Автоисправление активно · Ru ⇄ En")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.85))
-            }
-            Spacer()
-            // кнопка как в оригинале: «Приостановить» / «Возобновить»
-            Text(paused ? "Возобновить" : "Приостановить")
-                .font(.system(size: 11.5, weight: .semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(hover ? 0.32 : 0.24)))
-                .foregroundColor(.white)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    paused.toggle()
-                    let snap = engine.s.clone()
-                    snap.paused = paused
-                    SettingsStore.save(snap)
-                    engine.apply(snap)
-                }
-                .onHover { hover = $0 }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(
-            LinearGradient(colors: paused ? [t.paused1, t.paused2] : [t.hero1, t.hero2],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-        )
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08)))
-        .cornerRadius(14)
-        .onAppear { paused = engine.s.paused }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("os.paused"))) { _ in
-            paused = engine.s.paused
-        }
     }
 }
 
@@ -416,22 +303,28 @@ struct PageCard<Content: View>: View {
         let t = theme.t
         VStack(alignment: .leading, spacing: 0) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 14).fill(t.card))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(t.cardBorder))
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 12).fill(t.card))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(t.cardBorder, lineWidth: 1))
     }
 }
 
-struct PageHeader: View {
+/// Подзаголовок секции над карточкой.
+struct SectionTitle: View {
     let title: String
-    let sub: String
+    var sub: String? = nil
     @ObservedObject private var theme = ThemeEnv.shared
     var body: some View {
         let t = theme.t
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 15.5, weight: .bold)).foregroundColor(t.text)
-            Text(sub).font(.system(size: 10.5)).foregroundColor(t.dim)
+            Text(title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(t.text)
+            if let s = sub {
+                Text(s).font(.system(size: 10.5)).foregroundColor(t.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .padding(.horizontal, 4)
+        .padding(.top, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -453,6 +346,7 @@ struct Row<Trailing: View>: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 12.5)).foregroundColor(t.text)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let s = sub {
                     Text(s).font(.system(size: 10.5)).foregroundColor(t.dim)
                         .fixedSize(horizontal: false, vertical: true)
@@ -461,7 +355,7 @@ struct Row<Trailing: View>: View {
             Spacer(minLength: 12)
             trailing()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 9)
     }
 }
@@ -475,7 +369,6 @@ struct ToggleButton: View {
     var disabled: Bool = false
     let action: () -> Void
     @ObservedObject private var theme = ThemeEnv.shared
-    @State private var hover = false
 
     var body: some View {
         let t = theme.t
@@ -487,22 +380,25 @@ struct ToggleButton: View {
             }
             ZStack {
                 Capsule().fill(on ? t.accent : t.trackOff)
-                    .frame(width: 40, height: 22)
+                    .frame(width: 38, height: 22)
                 Circle().fill(.white)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 18, height: 18)
                     .shadow(color: .black.opacity(0.2), radius: 1, y: 0.5)
-                    .offset(x: on ? 9 : -9)
+                    .offset(x: on ? 8 : -8)
                     .animation(.easeInOut(duration: 0.15), value: on)
             }
         }
         .opacity(disabled ? 0.4 : 1)
         .contentShape(Rectangle())
         .onTapGesture { if !disabled { action() } }
-        .onHover { hover = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(on ? "включено" : "выключено")
     }
 }
 
-/// Сегментированный выбор (порт ChoiceSeg).
+/// Сегментированный выбор (порт ChoiceSeg): приподнятая таблетка с мягкой тенью
+/// на утопленной дорожке, без синей обводки выбранного варианта (§24.5 п.2).
 struct ChoiceSeg: View {
     let items: [String]
     @Binding var index: Int
@@ -512,28 +408,35 @@ struct ChoiceSeg: View {
         let t = theme.t
         HStack(spacing: 2) {
             ForEach(0..<items.count, id: \.self) { i in
+                let sel = index == i
                 Text(items[i])
-                    .font(.system(size: 11, weight: index == i ? .semibold : .regular))
+                    .font(.system(size: 11, weight: sel ? .semibold : .regular))
+                    .lineLimit(1)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7)
-                        .fill(index == i ? t.accentSoft : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 7)
-                        .stroke(index == i ? t.accent : .clear))
-                    .foregroundColor(index == i ? t.text : t.dim)
-                    .onTapGesture { index = i }
+                    .background(
+                        RoundedRectangle(cornerRadius: UiTheme.segThumbRadius)
+                            .fill(sel ? t.segThumb : Color.clear)
+                            .shadow(color: sel ? t.segShadow : .clear,
+                                    radius: UiTheme.segShadowRadius, y: UiTheme.segShadowY)
+                    )
+                    .foregroundColor(sel ? t.text : t.dim)
+                    .contentShape(Rectangle())
+                    .onTapGesture { if index != i { index = i } }
             }
         }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 9).fill(t.input))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(t.inputBorder))
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: UiTheme.segTrackRadius).fill(t.segTrack))
+        .fixedSize()
     }
 }
 
-/// Кнопка (порт RoundedButton).
+/// Кнопка (порт RoundedButton): обычная, акцентная (accent) или опасная (danger).
 struct AccentButton: View {
     let title: String
     var accent: Bool
+    var danger: Bool = false
+    var compact: Bool = false
     let action: () -> Void
     @ObservedObject private var theme = ThemeEnv.shared
     @State private var hover = false
@@ -544,33 +447,128 @@ struct AccentButton: View {
         // с клавиатуры и не съедается соседними жестами
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 8)
+                .font(.system(size: compact ? 11.5 : 12, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, compact ? 12 : 16)
+                .padding(.vertical, compact ? 5 : 7)
                 .background(
                     Group {
-                        if accent {
-                            // градиент Accent->AccentPressed, как RoundedButton в оригинале
-                            LinearGradient(colors: [hover ? t.accentHover : t.buttonAccent, t.accentPressed],
-                                           startPoint: .top, endPoint: .bottom)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        if danger {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(t.danger.opacity(hover ? 0.9 : 1))
+                        } else if accent {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(hover ? t.accentHover : t.buttonAccent)
                         } else {
-                            RoundedRectangle(cornerRadius: 10)
+                            RoundedRectangle(cornerRadius: 8)
                                 .fill(hover ? t.rowHover : t.chipBg)
                         }
                     }
                 )
-                .overlay(RoundedRectangle(cornerRadius: 10)
-                    .stroke(accent ? Color.clear : t.cardBorder))
-                .foregroundColor(accent ? .white : t.text)
-                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder((accent || danger) ? Color.clear : t.cardBorder, lineWidth: 1))
+                .foregroundColor((accent || danger) ? .white : t.text)
+                .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
     }
 }
 
-/// Поле захвата хоткея (порт HotkeyBox): клик — захват, Backspace — очистить, Esc — отмена.
+/// Тег-чип с крестиком удаления.
+struct TagChip: View {
+    let title: String
+    let onRemove: () -> Void
+    @ObservedObject private var theme = ThemeEnv.shared
+    @State private var hover = false
+
+    var body: some View {
+        let t = theme.t
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundColor(t.text)
+                .lineLimit(1)
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(hover ? t.danger : t.dim)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hover = $0 }
+            .help("Убрать «\(title)»")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(t.chipBg))
+        .overlay(Capsule().strokeBorder(t.cardBorder, lineWidth: 1))
+    }
+}
+
+/// Перенос тегов-чипов по строкам (Layout, macOS 13+).
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? 10_000
+        var x: CGFloat = 0, y: CGFloat = 0, lineH: CGFloat = 0, widest: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > 0 && x + s.width > maxW {
+                x = 0
+                y += lineH + lineSpacing
+                lineH = 0
+            }
+            x += s.width + spacing
+            lineH = max(lineH, s.height)
+            widest = max(widest, x - spacing)
+        }
+        return CGSize(width: proposal.width ?? widest, height: y + lineH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, lineH: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + s.width > bounds.maxX {
+                x = bounds.minX
+                y += lineH + lineSpacing
+                lineH = 0
+            }
+            v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+            x += s.width + spacing
+            lineH = max(lineH, s.height)
+        }
+    }
+}
+
+/// Подпись хоткея в стиле macOS: ⌃⌥⇧⌘ + клавиша.
+func hotkeyLabel(vk: Int, mods: Int) -> String {
+    if vk == 0 { return "Не задано" }
+    var s = ""
+    if mods & HK.CTRL != 0 { s += "⌃" }
+    if mods & HK.ALT != 0 { s += "⌥" }
+    if mods & HK.SHIFT != 0 { s += "⇧" }
+    if mods & HK.CMD != 0 { s += "⌘" }
+    let key: String
+    switch vk {
+    case KeyCodeMap.leftShift: key = "Левый ⇧"
+    case KeyCodeMap.rightShift: key = "Правый ⇧"
+    case KeyCodeMap.capsLock: key = "⇪ Caps Lock"
+    case KeyCodeMap.space: key = "Пробел"
+    case KeyCodeMap.enter: key = "↩"
+    case KeyCodeMap.backspace: key = "⌫"
+    case KeyCodeMap.tab: key = "⇥"
+    default: key = KeyCodeMap.name(of: vk)
+    }
+    return s.isEmpty ? key : s + " " + key
+}
+
+/// Поле захвата хоткея в виде кейкапа: клик — захват, Backspace — очистить, Esc — отмена.
 struct HotkeyBox: NSViewRepresentable {
     @Binding var vk: Int
     @Binding var mods: Int
@@ -584,9 +582,16 @@ struct HotkeyBox: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: HotkeyNsView, context: Context) {
-        nsView.displayVk = vk
-        nsView.displayMods = mods
-        nsView.display()
+        nsView.onSet = { vk, mods in
+            self.vk = vk; self.mods = mods
+        }
+        // захват и текст ошибки не трогаем: программная синхронизация модели
+        // (os.stateChanged) не должна сбрасывать активный захват
+        if nsView.displayVk != vk || nsView.displayMods != mods {
+            nsView.displayVk = vk
+            nsView.displayMods = mods
+        }
+        nsView.needsDisplay = true
     }
 
     final class HotkeyNsView: NSView {
@@ -598,42 +603,34 @@ struct HotkeyBox: NSViewRepresentable {
 
         override func draw(_ dirtyRect: NSRect) {
             let t = UiTheme.shared
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+            // кейкап: «подошва» на 1.5 pt ниже лицевой грани
+            let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let base = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
+            (capturing ? t.accent : t.inputBorder).setFill()
+            base.fill()
+            let face = NSRect(x: r.minX, y: r.minY + 1.5, width: r.width, height: r.height - 1.5)
+            let facePath = NSBezierPath(roundedRect: face.insetBy(dx: capturing ? 1 : 0.5, dy: capturing ? 1 : 0.5),
+                                        xRadius: 5.5, yRadius: 5.5)
             (capturing ? t.accentSoft : t.input).setFill()
-            path.fill()
-            (capturing ? t.accent : t.inputBorder).setStroke()
-            path.lineWidth = 1
-            path.stroke()
+            facePath.fill()
 
-            if let err = errorText {
-                let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-                let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: t.danger]
-                let size = (err as NSString).size(withAttributes: attr)
-                (err as NSString).draw(at: NSPoint(x: bounds.midX - size.width / 2,
-                                                   y: bounds.midY - size.height / 2),
-                                        withAttributes: attr)
-                return
-            }
             let text: String
-            if capturing {
+            let color: NSColor
+            if let err = errorText {
+                text = err
+                color = t.danger
+            } else if capturing {
                 text = "Нажмите сочетание…"
-            } else if displayVk == 0 {
-                text = "Не задано"
+                color = t.accent
             } else {
-                var parts: [String] = []
-                if displayMods & HK.CTRL != 0 { parts.append("Ctrl") }
-                if displayMods & HK.ALT != 0 { parts.append("Alt") }
-                if displayMods & HK.CMD != 0 { parts.append("Cmd") }
-                if displayMods & HK.SHIFT != 0 { parts.append("Shift") }
-                parts.append(KeyCodeMap.name(of: displayVk))
-                text = parts.joined(separator: " + ")
+                text = hotkeyLabel(vk: displayVk, mods: displayMods)
+                color = displayVk == 0 ? t.dim : t.text
             }
-            let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-            let color = capturing ? t.accent : (displayVk == 0 ? t.dim : t.text)
+            let font = NSFont.systemFont(ofSize: 11.5, weight: displayVk == 0 ? .regular : .medium)
             let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
             let size = (text as NSString).size(withAttributes: attr)
-            (text as NSString).draw(at: NSPoint(x: bounds.midX - size.width / 2,
-                                                y: bounds.midY - size.height / 2),
+            (text as NSString).draw(at: NSPoint(x: face.midX - size.width / 2,
+                                                y: face.midY - size.height / 2),
                                      withAttributes: attr)
         }
 
@@ -645,6 +642,7 @@ struct HotkeyBox: NSViewRepresentable {
         }
 
         override var acceptsFirstResponder: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
 
         // Shift/Caps приходят как flagsChanged, а не keyDown — но именно они
         // дефолтные тап-клавиши раскладки, их надо уметь захватывать
@@ -656,9 +654,9 @@ struct HotkeyBox: NSViewRepresentable {
             let m = event.modifierFlags
             let otherMods = m.contains(.control) || m.contains(.option) || m.contains(.command)
             guard !otherMods else { return }
-            onSet?(code, 0)
             capturing = false
             errorText = nil
+            onSet?(code, 0)
             needsDisplay = true
         }
 
@@ -666,16 +664,16 @@ struct HotkeyBox: NSViewRepresentable {
             guard capturing else { return }
             let code = Int(event.keyCode)
             errorText = nil
-            if event.keyCode == 53 { // Esc — отмена
+            if event.keyCode == 53 { // Esc — отмена захвата
                 capturing = false
                 needsDisplay = true
                 return
             }
             if event.keyCode == KeyCodeMap.backspace {
-                let m = event.modifierFlags
+                let m = event.modifierFlags.intersection([.control, .option, .command, .shift])
                 if m.isEmpty { // голый Backspace очищает, как в оригинале
-                    onSet?(0, 0)
                     capturing = false
+                    onSet?(0, 0)
                     needsDisplay = true
                 }
                 return
@@ -691,20 +689,54 @@ struct HotkeyBox: NSViewRepresentable {
                 || code == KeyCodeMap.space
             if needsMod && (mods & (HK.CTRL | HK.ALT | HK.CMD)) == 0 {
                 NSSound.beep()
-                errorText = "Нужен Ctrl или Alt" // беззвучный для глаз beep недостаточен
+                errorText = "Нужен ⌃, ⌥ или ⌘"
                 needsDisplay = true
                 return
             }
+            capturing = false
             errorText = nil
             onSet?(code, mods)
-            capturing = false
             needsDisplay = true
         }
 
         override func resignFirstResponder() -> Bool {
             capturing = false
+            errorText = nil
             needsDisplay = true
             return true
+        }
+    }
+}
+
+/// Строка хоткея: кейкап + кнопка «×» очистки.
+struct HotkeyRow: View {
+    let title: String
+    let sub: String?
+    @Binding var vk: Int
+    @Binding var mods: Int
+    @ObservedObject private var theme = ThemeEnv.shared
+
+    var body: some View {
+        let t = theme.t
+        Row(title: title, sub: sub) {
+            HStack(spacing: 6) {
+                HotkeyBox(vk: $vk, mods: $mods)
+                    .frame(width: 150, height: 26)
+                Button {
+                    vk = 0
+                    mods = 0
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(t.dim)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(vk == 0 ? 0 : 1)
+                .disabled(vk == 0)
+                .help("Очистить сочетание")
+            }
         }
     }
 }
@@ -712,92 +744,54 @@ struct HotkeyBox: NSViewRepresentable {
 struct DarkTextField: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String = ""
-    var multiline: Bool = false
     var onFocused: ((Bool) -> Void)?
+    var onSubmit: (() -> Void)?
 
-    func makeNSView(context: Context) -> NSView {
-        if multiline {
-            let scroll = NSScrollView()
-            scroll.hasVerticalScroller = false
-            scroll.borderType = .noBorder
-            let tv = NSTextView()
-            tv.isRichText = false
-            tv.font = .systemFont(ofSize: 12)
-            tv.isVerticallyResizable = true
-            tv.autoresizingMask = [.width]
-            tv.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-            tv.textContainer?.widthTracksTextView = true
-            tv.delegate = context.coordinator
-            tv.string = text
-            scroll.documentView = tv
-            applyTheme(scroll: scroll, tv: tv)
-            return scroll
-        }
+    func makeNSView(context: Context) -> NSTextField {
         let tf = NSTextField()
         tf.placeholderString = placeholder
         tf.font = .systemFont(ofSize: 12)
         tf.usesSingleLineMode = true
+        tf.lineBreakMode = .byTruncatingTail
+        tf.cell?.isScrollable = true
         tf.delegate = context.coordinator
-        applyTheme(tf: tf)
+        applyTheme(tf)
         return tf
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if let tf = nsView as? NSTextField {
-            if tf.stringValue != text { tf.stringValue = text }
-            applyTheme(tf: tf)
-        } else if let scroll = nsView as? NSScrollView, let tv = scroll.documentView as? NSTextView {
-            if tv.string != text { tv.string = text }
-            applyTheme(scroll: scroll, tv: tv)
-        }
+    func updateNSView(_ tf: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        // перезапись только при реальном расхождении: перечитывание модели по
+        // os.stateChanged не трогает недописанный текст
+        if tf.stringValue != text { tf.stringValue = text }
+        applyTheme(tf)
     }
 
     /// Тема применяется явно — поле не зависит от системного оформления.
-    private func applyTheme(tf: NSTextField? = nil, scroll: NSScrollView? = nil, tv: NSTextView? = nil) {
+    /// Фон и рамку рисует обёртка InputField.
+    private func applyTheme(_ tf: NSTextField) {
         let t = UiTheme.shared
-        let appearance = NSAppearance(named: UiTheme.shared.isLight ? .aqua : .darkAqua)
-        if let tf = tf {
-            tf.drawsBackground = true
-            tf.backgroundColor = t.input
-            tf.textColor = t.text
-            tf.isBordered = false
-            tf.focusRingType = .none
-            tf.appearance = appearance
-            tf.wantsLayer = true
-            tf.layer?.cornerRadius = 7
-            tf.layer?.borderWidth = 1
-            tf.layer?.borderColor = t.inputBorder.cgColor
-        }
-        if let scroll = scroll {
-            // NSScrollView по умолчанию рисует свой (системный, белый) фон — глушим,
-            // фон несёт сам NSTextView; бордер на слое scroll
-            scroll.drawsBackground = false
-            scroll.wantsLayer = true
-            scroll.layer?.cornerRadius = 7
-            scroll.layer?.borderWidth = 1
-            scroll.layer?.borderColor = t.inputBorder.cgColor
-            scroll.layer?.backgroundColor = t.input.cgColor
-            if let tv = tv {
-                tv.drawsBackground = true
-                tv.backgroundColor = t.input
-                tv.textColor = t.text
-                tv.insertionPointColor = t.accent
-                tv.appearance = appearance
-            }
+        tf.drawsBackground = false
+        tf.textColor = t.text
+        tf.isBordered = false
+        tf.isBezeled = false
+        tf.focusRingType = .none
+        tf.appearance = NSAppearance(named: t.isLight ? .aqua : .darkAqua)
+        if !placeholder.isEmpty {
+            tf.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+                .foregroundColor: t.dim,
+                .font: NSFont.systemFont(ofSize: 12),
+            ])
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    final class Coordinator: NSObject, NSTextFieldDelegate, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: DarkTextField
         init(_ p: DarkTextField) { parent = p }
         func controlTextDidChange(_ obj: Notification) {
-            if let tf = obj.object as? NSTextField {
-                parent.text = tf.stringValue
-            } else if let tv = obj.object as? NSTextView {
-                parent.text = tv.string
-            }
+            if let tf = obj.object as? NSTextField { parent.text = tf.stringValue }
         }
         func controlTextDidBeginEditing(_ obj: Notification) {
             parent.onFocused?(true)
@@ -805,95 +799,193 @@ struct DarkTextField: NSViewRepresentable {
         func controlTextDidEndEditing(_ obj: Notification) {
             parent.onFocused?(false)
         }
-        func textDidChange(_ obj: Notification) {
-            if let tv = obj.object as? NSTextView { parent.text = tv.string }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+            if sel == #selector(NSResponder.insertNewline(_:)), let submit = parent.onSubmit {
+                submit()
+                return true
+            }
+            return false
         }
     }
 }
 
-/// Модель настроек для UI (сохранение по кнопке, как в оригинале).
+/// Поле ввода в стиле карточек: рамка и фон SwiftUI, текст по центру по вертикали.
+struct InputField: View {
+    @Binding var text: String
+    var placeholder: String = ""
+    var onFocused: ((Bool) -> Void)?
+    var onSubmit: (() -> Void)?
+    @ObservedObject private var theme = ThemeEnv.shared
+
+    var body: some View {
+        let t = theme.t
+        DarkTextField(text: $text, placeholder: placeholder, onFocused: onFocused, onSubmit: onSubmit)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7).fill(t.input))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(t.inputBorder, lineWidth: 1))
+    }
+}
+
+// ---------------------------------------------------------------- модель
+
+/// Модель окна настроек с мгновенным автосохранением (§24.5 п.2).
+/// Каждое изменение поля настроек планирует одно сохранение на следующий тик main
+/// (несколько полей одной правки — например, vk+mods хоткея — склеиваются в одну запись).
+/// Перечитывание из движка (`reload`) идёт под `isReloading` и не автосохраняет.
 public final class SettingsUiModel: ObservableObject {
-    @Published var fixOnEnter = true
-    @Published var autoConvert = true
-    @Published var lockAuto = true
-    @Published var sensIndex = 1
+    public enum SaveState: Equatable { case idle, saved, failed }
+
+    private weak var engine: Engine?
+    public private(set) var isReloading = false
+    private var savePending = false
+    private var flashToken = 0
+
+    @Published var autoConvert = true { didSet { touch() } }
+    @Published var fixOnEnter = true { didSet { touch() } }
+    @Published var lockAuto = false { didSet { touch() } }
+    @Published var sensIndex = 1 { didSet { touch() } }
+    @Published var showPopup = true { didSet { touch() } }
+
+    @Published var hkRuVk = 0 { didSet { touch() } }
+    @Published var hkRuMods = 0 { didSet { touch() } }
+    @Published var hkEnVk = 0 { didSet { touch() } }
+    @Published var hkEnMods = 0 { didSet { touch() } }
+    @Published var hkWordVk = 0 { didSet { touch() } }
+    @Published var hkWordMods = 0 { didSet { touch() } }
+    @Published var hkSelVk = 0 { didSet { touch() } }
+    @Published var hkSelMods = 0 { didSet { touch() } }
+    @Published var hkUndoVk = 0 { didSet { touch() } }
+    @Published var hkUndoMods = 0 { didSet { touch() } }
+    @Published var hkAutoVk = 0 { didSet { touch() } }
+    @Published var hkAutoMods = 0 { didSet { touch() } }
+    @Published var hkPasteVk = 0 { didSet { touch() } }
+    @Published var hkPasteMods = 0 { didSet { touch() } }
+    @Published var optionFlip = true { didSet { touch() } }
+    @Published var doubleShift = true { didSet { touch() } }
+    @Published var shiftShiftToggle = false { didSet { touch() } }
+
+    @Published var themeIndex = 0 {
+        didSet {
+            // палитра меняется сразу (как SelectedChanged -> ApplyMode в оригинале)
+            if !isReloading && UiTheme.shared.mode != themeIndex {
+                UiTheme.shared.applyMode(themeIndex)
+                ThemeEnv.shared.refresh()
+            }
+            touch()
+        }
+    }
+    @Published var startWithSystem = false { didSet { touch() } }
+    @Published var restoreClipboard = true { didSet { touch() } }
+    @Published var devLog = false { didSet { touch() } }
+
+    // --- не настройки: живые списки движка и черновики полей ввода (без автосохранения)
+    @Published var rejectedWords: [String] = []
+    @Published var excludedApps: [String] = []
+    @Published var currentAppKey = ""
+    @Published var currentAppDisplay = ""
+    @Published var currentAppExcluded = false
     @Published var sandbox = ""
+    @Published var newWord = ""
+    @Published var saveState: SaveState = .idle
 
-    @Published var hkRuVk = 0; @Published var hkRuMods = 0
-    @Published var hkEnVk = 0; @Published var hkEnMods = 0
-    @Published var hkWordVk = 0; @Published var hkWordMods = 0
-    @Published var hkSelVk = 0; @Published var hkSelMods = 0
-    @Published var hkUndoVk = 0; @Published var hkUndoMods = 0
-    @Published var hkAutoVk = 0; @Published var hkAutoMods = 0
-    @Published var hkPasteVk = 0; @Published var hkPasteMods = 0
-    @Published var doubleShift = true
+    public init() {}
 
-    // жесты «как в Caramba»
-    @Published var optionFlip = true
-    @Published var pastePlain = true
-    @Published var shiftShiftToggle = false
-
-    @Published var themeIndex = 0
-    @Published var showPopup = true
-    @Published var restoreClipboard = true
-    @Published var devLog = false
-    @Published var startWithSystem = false
-    @Published var exclusions = ""
-
-    /// Базлайн для dirty-детекта (закрытие окна с несохранёнными правками).
-    private var baseline: [String: String] = [:]
-
-    func snapshotFields() -> [String: String] {
-        return ["fixOnEnter": "\(fixOnEnter)", "autoConvert": "\(autoConvert)",
-                "lockAuto": "\(lockAuto)", "sens": "\(sensIndex)", "sandbox": sandbox,
-                "ru": "\(hkRuVk):\(hkRuMods)", "en": "\(hkEnVk):\(hkEnMods)",
-                "word": "\(hkWordVk):\(hkWordMods)", "sel": "\(hkSelVk):\(hkSelMods)",
-                "undo": "\(hkUndoVk):\(hkUndoMods)", "auto": "\(hkAutoVk):\(hkAutoMods)",
-                "paste": "\(hkPasteVk):\(hkPasteMods)",
-                "ds": "\(doubleShift)", "optflip": "\(optionFlip)",
-                "pasteplain": "\(pastePlain)", "shiftshift": "\(shiftShiftToggle)",
-                "theme": "\(themeIndex)", "popup": "\(showPopup)",
-                "clip": "\(restoreClipboard)", "devlog": "\(devLog)",
-                "autostart": "\(startWithSystem)",
-                "excl": exclusions]
+    public func attach(_ engine: Engine) {
+        self.engine = engine
+        reload()
     }
 
-    public var isDirty: Bool { !baseline.isEmpty && snapshotFields() != baseline }
+    /// Программная синхронизация с движком (os.stateChanged, сброс к заводским):
+    /// без автосохранения и индикатора, черновики полей и захват хоткея не трогает.
+    public func reload() {
+        guard let engine = engine else { return }
+        if savePending { flushSave() }
+        isReloading = true
+        load(engine.s)
+        rejectedWords = engine.getRejectedWords()
+        excludedApps = SettingsUiModel.parseExclusions(engine.s.exclusions)
+        let exec = engine.lastExternalAppExec
+        let name = engine.lastExternalAppName
+        currentAppKey = exec.isEmpty ? name : exec
+        currentAppDisplay = engine.lastExternalAppDisplayName
+        currentAppExcluded = !currentAppKey.isEmpty && engine.isLastExternalAppExcluded()
+        isReloading = false
+        // тема могла смениться сбросом к заводским — палитру догоняем без автосохранения
+        if UiTheme.shared.mode != themeIndex {
+            UiTheme.shared.applyMode(themeIndex)
+            ThemeEnv.shared.refresh()
+        }
+    }
 
-    public func refreshBaseline() { baseline = snapshotFields() }
+    private func touch() {
+        guard !isReloading, engine != nil, !savePending else { return }
+        savePending = true
+        DispatchQueue.main.async { [weak self] in self?.flushSave() }
+    }
 
-    /// refreshBaseline=false — «Сбросить»: поля показывают дефолты, но считаются
-    /// несохранёнными (isDirty), пока юзер не нажал «Сохранить».
-    public func load(_ s: Settings, refreshBaseline: Bool = true) {
-        fixOnEnter = s.fixOnEnter
+    /// Немедленно записать отложенную правку (закрытие окна, перечитывание).
+    public func flushSave() {
+        guard savePending else { return }
+        savePending = false
+        guard let engine = engine else { return }
+        let ok = autosaveSettings(engine: engine, model: self)
+        flash(ok ? .saved : .failed)
+    }
+
+    private func flash(_ st: SaveState) {
+        flashToken += 1
+        let token = flashToken
+        saveState = st
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self, self.flashToken == token else { return }
+            self.saveState = .idle
+        }
+    }
+
+    static func parseExclusions(_ raw: String) -> [String] {
+        raw.lowercased()
+            .split(whereSeparator: { ",;".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    func load(_ s: Settings) {
         autoConvert = s.autoConvertOnWordEnd
+        fixOnEnter = s.fixOnEnter
         lockAuto = s.lockAutoAfterManualSwitch
         sensIndex = s.sensitivity <= 0.85 ? 0 : (s.sensitivity >= 1.25 ? 2 : 1)
+        showPopup = s.showPopup
         hkRuVk = s.hotRuVk; hkRuMods = s.hotRuMods
         hkEnVk = s.hotEnVk; hkEnMods = s.hotEnMods
         hkWordVk = s.hotFixWordVk; hkWordMods = s.hotFixWordMods
         hkSelVk = s.hotFixSelVk; hkSelMods = s.hotFixSelMods
         hkUndoVk = s.hotUndoVk; hkUndoMods = s.hotUndoMods
         hkAutoVk = s.hotAutoToggleVk; hkAutoMods = s.hotAutoToggleMods
-        hkPasteVk = s.hotPasteVk; hkPasteMods = s.hotPasteMods
-        doubleShift = s.doubleShiftSwitch
+        // отдельного тумблера «Вставка без форматирования» в UI v2 нет:
+        // выключенный pastePlain отображается пустым хоткеем
+        if s.pastePlain {
+            hkPasteVk = s.hotPasteVk; hkPasteMods = s.hotPasteMods
+        } else {
+            hkPasteVk = 0; hkPasteMods = 0
+        }
         optionFlip = s.optionFlip
-        pastePlain = s.pastePlain
+        doubleShift = s.doubleShiftSwitch
         shiftShiftToggle = s.shiftShiftToggle
         themeIndex = s.themeMode
-        showPopup = s.showPopup
+        startWithSystem = s.startWithSystem
         restoreClipboard = s.restoreClipboard
         devLog = s.devLog
-        startWithSystem = s.startWithSystem
-        exclusions = s.exclusions
-        if refreshBaseline { self.refreshBaseline() }
     }
 
-    public func write(_ s: Settings) {
-        s.fixOnEnter = fixOnEnter
+    /// Пишет в `s` только поля окна; всё остальное (exclusions, paused, скрытые
+    /// INI-ключи) вызывающий берёт из живого `engine.s`.
+    func write(_ s: Settings) {
         s.autoConvertOnWordEnd = autoConvert
+        s.fixOnEnter = fixOnEnter
         s.lockAutoAfterManualSwitch = lockAuto
         s.sensitivity = sensIndex == 0 ? 0.7 : (sensIndex == 2 ? 1.5 : 1.0)
+        s.showPopup = showPopup
         s.hotRuVk = hkRuVk; s.hotRuMods = hkRuMods
         s.hotEnVk = hkEnVk; s.hotEnMods = hkEnMods
         s.hotFixWordVk = hkWordVk; s.hotFixWordMods = hkWordMods
@@ -901,44 +993,34 @@ public final class SettingsUiModel: ObservableObject {
         s.hotUndoVk = hkUndoVk; s.hotUndoMods = hkUndoMods
         s.hotAutoToggleVk = hkAutoVk; s.hotAutoToggleMods = hkAutoMods
         s.hotPasteVk = hkPasteVk; s.hotPasteMods = hkPasteMods
-        s.doubleShiftSwitch = doubleShift
+        s.pastePlain = hkPasteVk != 0
         s.optionFlip = optionFlip
-        s.pastePlain = pastePlain
+        s.doubleShiftSwitch = doubleShift
         s.shiftShiftToggle = shiftShiftToggle
         s.themeMode = themeIndex
-        s.showPopup = showPopup
+        s.startWithSystem = startWithSystem
         s.restoreClipboard = restoreClipboard
         s.devLog = devLog
-        s.startWithSystem = startWithSystem
-        s.exclusions = exclusions
-            .replacingOccurrences(of: "\n", with: ",")  // ini однострочный
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
-/// Атомарное применение настроек, как Apply в C#: копия + подмена ссылки —
-/// тап между полями не увидит полуобновлённый хоткей. false — ini не записался.
+/// Автосохранение (§24.5 п.2): база — клон ЖИВОГО `engine.s`, поэтому `exclusions`,
+/// `paused` и скрытые INI-ключи (`minWordLen`, `spaceDedupMs`, `tapMinMs`,
+/// `pasteConvertApps`, `defaultsV`) никогда не откатываются копией окна.
+/// false — settings.ini не записался.
 @discardableResult
-func applySettingsFromModel(engine: Engine, model: SettingsUiModel) -> Bool {
-    let wasEnabled = Autostart.isEnabled()
-    let snapshot = Settings()
-    snapshot.paused = engine.s.paused // пауза не из UI-модели
-    // ini-only поля нет в UI-модели: иначе каждый Save затирал бы их дефолтами
-    snapshot.minWordLen = engine.s.minWordLen
-    snapshot.spaceDedupMs = engine.s.spaceDedupMs
-    snapshot.tapMinMs = engine.s.tapMinMs
-    // бои 21:31/21:44/22:42 16.11: сейв настроек в 02:00 вытер PasteConvertApps=bb
-    // дефолтом — bb потерял паст-маршрут, авто-конверт пошёл забоем, поле
-    // переиграло инжекцию ('lf'->'laaда'). ini-only поле обязано копироваться
-    snapshot.pasteConvertApps = engine.s.pasteConvertApps
-    snapshot.defaultsV = engine.s.defaultsV
-    model.write(snapshot)
-    guard SettingsStore.save(snapshot) else { return false }
-    if snapshot.startWithSystem != wasEnabled {
-        Autostart.setEnabled(snapshot.startWithSystem)
+func autosaveSettings(engine: Engine, model: SettingsUiModel) -> Bool {
+    let live = engine.s
+    let snap = live.clone()
+    model.write(snap)
+    snap.exclusions = live.exclusions
+    snap.paused = live.paused
+    snap.pastePlain = snap.hotPasteVk != 0
+    guard SettingsStore.save(snap) else { return false }
+    if snap.startWithSystem != live.startWithSystem {
+        Autostart.setEnabled(snap.startWithSystem)
     }
-    engine.apply(snapshot)
-    model.refreshBaseline()
+    engine.apply(snap)
     return true
 }
 
@@ -949,39 +1031,47 @@ struct MainPage: View {
     @ObservedObject var model: SettingsUiModel
     @ObservedObject private var theme = ThemeEnv.shared
 
+    static let sensHints = [
+        "Исправляет только явные ошибки — меньше всего ложных срабатываний",
+        "Рекомендуется: исправляет уверенные случаи и не трогает спорные",
+        "Исправляет даже короткие и редкие слова — иногда может ошибиться",
+    ]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(title: "Основное", sub: "Автоисправление неверной раскладки при вводе")
-            PageCard {
-                Row(title: "Автоисправление по границе слова",
-                    sub: "Исправляет слово не в той раскладке после пробела или знака препинания") {
-                    ToggleButton(on: model.autoConvert) { model.autoConvert.toggle() }
-                }
-                DividerW()
-                Row(title: "Исправлять слово перед Enter",
-                    sub: "Enter перехватывается, слово правится до отправки") {
-                    ToggleButton(on: model.fixOnEnter) { model.fixOnEnter.toggle() }
-                }
-                DividerW()
-                Row(title: "Не трогать после ручного выбора языка",
-                    sub: "После тапа Shift / ручной смены автодетект молчит до смены окна или паузы 3 с") {
-                    ToggleButton(on: model.lockAuto) { model.lockAuto.toggle() }
-                }
-                DividerW()
-                Row(title: "Как часто вмешиваться", sub: nil) {
-                    ChoiceSeg(items: ["Низкая", "Средняя", "Высокая"], index: $model.sensIndex)
-                }
+        PageCard {
+            Row(title: "Автоматически исправлять раскладку",
+                sub: "Слово, набранное не в той раскладке, исправится после пробела или знака препинания") {
+                ToggleButton(on: model.autoConvert) { model.autoConvert.toggle() }
             }
-            PageCard {
-                Row(title: "Попробуйте",
-                    sub: "Напечатайте ghbdtn и пробел — исправится сразу")
-                DarkTextField(text: $model.sandbox,
-                              onFocused: { engine.sandboxFocused = $0 })
-                    .overlay(RoundedRectangle(cornerRadius: 7)
-                        .stroke(theme.t.inputBorder))
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
+            DividerW()
+            Row(title: "Исправлять перед отправкой по Enter",
+                sub: "Последнее слово исправится до того, как сообщение уйдёт") {
+                ToggleButton(on: model.fixOnEnter) { model.fixOnEnter.toggle() }
             }
+            DividerW()
+            Row(title: "Не трогать первое слово после смены языка",
+                sub: "Если вы сами переключили язык, программа не будет с вами спорить") {
+                ToggleButton(on: model.lockAuto) { model.lockAuto.toggle() }
+            }
+            DividerW()
+            Row(title: "Чувствительность",
+                sub: Self.sensHints[max(0, min(model.sensIndex, 2))]) {
+                ChoiceSeg(items: ["Точно", "Баланс", "Максимум"], index: $model.sensIndex)
+            }
+            DividerW()
+            Row(title: "Показывать подсказку у курсора",
+                sub: "Маленькая плашка «ghbdtn → привет» рядом с текстом") {
+                ToggleButton(on: model.showPopup) { model.showPopup.toggle() }
+            }
+        }
+        PageCard {
+            Row(title: "Проверить работу",
+                sub: "Напечатайте ghbdtn и пробел — слово исправится на «привет»")
+            InputField(text: $model.sandbox,
+                       placeholder: "Попробуйте здесь…",
+                       onFocused: { engine.sandboxFocused = $0 })
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
         }
     }
 }
@@ -990,68 +1080,80 @@ struct KeysPage: View {
     let engine: Engine
     @ObservedObject var model: SettingsUiModel
     @ObservedObject private var theme = ThemeEnv.shared
+    @State private var shiftExpanded = false
 
-    /// Тап-переключение висит на Shift'ах? (тогда двойной Shift отключён, v3 §10)
+    /// Переключение языка висит на голых тапах Shift? Тогда двойной Shift недоступен (v3 §10).
     private var tapsOnShifts: Bool {
-        let shifts: Set<Int> = [0x38, 0x3C]
+        let shifts: Set<Int> = [KeyCodeMap.leftShift, KeyCodeMap.rightShift]
         return (model.hkRuMods == 0 && shifts.contains(model.hkRuVk))
             || (model.hkEnMods == 0 && shifts.contains(model.hkEnVk))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(title: "Горячие клавиши",
-                       sub: "Кликните по полю и нажмите сочетание; Backspace — очистить")
-            PageCard {
-                Row(title: "Русская раскладка",
-                    sub: "Тап Caps Lock / левого Shift / F9 — или сочетание с Ctrl") {
-                    HotkeyBox(vk: $model.hkRuVk, mods: $model.hkRuMods).frame(width: 190, height: 26)
+        let t = theme.t
+        SectionTitle(title: "Переворот и вставка",
+                     sub: "Кликните по клавише и нажмите сочетание; Backspace — очистить, Esc — отмена")
+        PageCard {
+            Row(title: "Быстрый переворот клавишей Option (⌥)",
+                sub: "Короткое нажатие одного Option переворачивает последнее слово туда и обратно") {
+                ToggleButton(on: model.optionFlip) { model.optionFlip.toggle() }
+            }
+            DividerW()
+            HotkeyRow(title: "Перевернуть последнее слово", sub: "Сработает даже после пробела или Enter",
+                      vk: $model.hkWordVk, mods: $model.hkWordMods)
+            DividerW()
+            HotkeyRow(title: "Перевернуть выделенный текст", sub: "Исправит выделение и переключит язык",
+                      vk: $model.hkSelVk, mods: $model.hkSelMods)
+            DividerW()
+            HotkeyRow(title: "Отменить автозамену", sub: "Вернёт слово и язык, которые были до исправления",
+                      vk: $model.hkUndoVk, mods: $model.hkUndoMods)
+            DividerW()
+            HotkeyRow(title: "Вставить текст без форматирования", sub: "Вставит из буфера только чистый текст",
+                      vk: $model.hkPasteVk, mods: $model.hkPasteMods)
+        }
+        SectionTitle(title: "Быстрое переключение языка")
+        PageCard {
+            HotkeyRow(title: "Включить Русский", sub: "Например, короткое нажатие левого Shift",
+                      vk: $model.hkRuVk, mods: $model.hkRuMods)
+            DividerW()
+            HotkeyRow(title: "Включить English", sub: "Например, короткое нажатие правого Shift",
+                      vk: $model.hkEnVk, mods: $model.hkEnMods)
+            DividerW()
+            HotkeyRow(title: "Поставить на паузу / возобновить", sub: nil,
+                      vk: $model.hkAutoVk, mods: $model.hkAutoMods)
+        }
+        PageCard {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { shiftExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(shiftExpanded ? 90 : 0))
+                        .foregroundColor(t.dim)
+                    Text("Дополнительные жесты Shift")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(t.text)
+                    Spacer()
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if shiftExpanded {
                 DividerW()
-                Row(title: "Английская раскладка",
-                    sub: "Тап правого Shift или другая своя клавиша") {
-                    HotkeyBox(vk: $model.hkEnVk, mods: $model.hkEnMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Исправить последнее слово",
-                    sub: "Сработает даже после пробела или Enter") {
-                    HotkeyBox(vk: $model.hkWordVk, mods: $model.hkWordMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Исправить выделенный текст",
-                    sub: "Конвертирует выделение и переключает раскладку") {
-                    HotkeyBox(vk: $model.hkSelVk, mods: $model.hkSelMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Двойной Shift — сменить раскладку",
+                Row(title: "Двойное нажатие Shift меняет язык",
                     sub: tapsOnShifts
-                        ? "Недоступно: переключение висит на тапах Shift'ов"
-                        : "Двойной тап любого Shift переключает на другую") {
-                    ToggleButton(on: model.doubleShift, disabled: tapsOnShifts) { model.doubleShift.toggle() }
+                        ? "Недоступно: одиночные нажатия Shift уже включают языки — освободите их выше"
+                        : "Дважды быстро нажмите любой Shift, чтобы сменить язык") {
+                    ToggleButton(on: model.doubleShift && !tapsOnShifts, disabled: tapsOnShifts) {
+                        model.doubleShift.toggle()
+                    }
                 }
                 DividerW()
-                Row(title: "Отменить последнюю автозамену",
-                    sub: "Вернуть слово и раскладку, которые были до автозамены") {
-                    HotkeyBox(vk: $model.hkUndoVk, mods: $model.hkUndoMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Пауза автоперевода",
-                    sub: "Глобальный тумблер; по умолчанию не назначена") {
-                    HotkeyBox(vk: $model.hkAutoVk, mods: $model.hkAutoMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Option-тап — перевернуть слово",
-                    sub: "Как в Caramba: короткий голый тап Option переворачивает слово туда-сюда") {
-                    ToggleButton(on: model.optionFlip) { model.optionFlip.toggle() }
-                }
-                DividerW()
-                Row(title: "Вставить без форматирования",
-                    sub: "Заменяет буфер на чистый текст и вставляет — Cmd+Shift+V по умолчанию") {
-                    HotkeyBox(vk: $model.hkPasteVk, mods: $model.hkPasteMods).frame(width: 190, height: 26)
-                }
-                DividerW()
-                Row(title: "Left Shift + Right Shift — вкл/выкл автопереключение",
-                    sub: "Зажать оба Shift одновременно") {
+                Row(title: "Левый и правый Shift вместе — пауза",
+                    sub: "Зажмите оба Shift одновременно, чтобы выключить или включить автозамену") {
                     ToggleButton(on: model.shiftShiftToggle) { model.shiftShiftToggle.toggle() }
                 }
             }
@@ -1059,104 +1161,202 @@ struct KeysPage: View {
     }
 }
 
-struct LookPage: View {
+struct DictionaryPage: View {
     let engine: Engine
     @ObservedObject var model: SettingsUiModel
     @ObservedObject private var theme = ThemeEnv.shared
 
+    private func addWord() {
+        let w = model.newWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !w.isEmpty else { return }
+        engine.addRejectedWord(w)
+        model.newWord = ""
+        model.reload()
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(title: "Внешний вид", sub: "Тема и уведомления")
-            PageCard {
-                Row(title: "Тема оформления", sub: nil) {
-                    ChoiceSeg(items: ["Системная", "Светлая", "Тёмная"], index: $model.themeIndex)
-                        .onChange(of: model.themeIndex) { newValue in
-                            // палитра меняется сразу (как в оригинале: SelectedChanged -> ApplyMode)
-                            UiTheme.shared.applyMode(newValue)
-                            theme.objectWillChange.send()
+        let t = theme.t
+        SectionTitle(title: "Слова-исключения (никогда не исправляются)",
+                     sub: model.rejectedWords.isEmpty ? nil : "Всего: \(model.rejectedWords.count)")
+        PageCard {
+            VStack(alignment: .leading, spacing: 10) {
+                if model.rejectedWords.isEmpty {
+                    Text("Пока пусто. Добавьте слово, которое программа не должна исправлять.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(t.dim)
+                } else {
+                    FlowLayout {
+                        ForEach(model.rejectedWords, id: \.self) { w in
+                            TagChip(title: w) {
+                                engine.removeRejectedWord(w)
+                                model.reload()
+                            }
                         }
+                    }
                 }
-                DividerW()
-                Row(title: "Показывать подсказку при исправлении",
-                    sub: "Плашка «ghbdtn → привет» возле курсора") {
-                    ToggleButton(on: model.showPopup) { model.showPopup.toggle() }
+                HStack(spacing: 8) {
+                    InputField(text: $model.newWord, placeholder: "Например, ghbdtn",
+                               onSubmit: { addWord() })
+                    AccentButton(title: "+ В словарь", accent: true, compact: true) { addWord() }
+                        .disabled(model.newWord.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
+            .padding(14)
         }
+        SectionTitle(title: "Программы, где автозамена выключена")
+        PageCard {
+            VStack(alignment: .leading, spacing: 10) {
+                if model.excludedApps.isEmpty {
+                    Text("Список пуст — автозамена работает во всех программах.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(t.dim)
+                } else {
+                    FlowLayout {
+                        ForEach(model.excludedApps, id: \.self) { app in
+                            TagChip(title: app) {
+                                engine.setAppExcluded(app, excluded: false)
+                                model.reload()
+                            }
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    if !model.currentAppKey.isEmpty && !model.currentAppExcluded {
+                        AccentButton(title: "+ Добавить «\(model.currentAppDisplay)»", accent: false, compact: true) {
+                            engine.setAppExcluded(model.currentAppKey, excluded: true)
+                            model.reload()
+                        }
+                    }
+                    AccentButton(title: "Выбрать программу…", accent: false, compact: true) {
+                        pickApplication()
+                    }
+                    Spacer()
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    /// Выбор программы вручную: NSOpenPanel в /Applications, ключ — имя исполняемого
+    /// файла в нижнем регистре (так его сравнивает `isExcludedHere`).
+    private func pickApplication() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [UTType.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.prompt = "Выключить автозамену"
+        panel.message = "Выберите программу, в которой автозамена не нужна"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let bundle = Bundle(url: url)
+        var key = (bundle?.executableURL?.lastPathComponent ?? "").lowercased()
+        if key.isEmpty { key = (bundle?.bundleIdentifier ?? "").lowercased() }
+        if key.isEmpty { key = url.deletingPathExtension().lastPathComponent.lowercased() }
+        guard !key.isEmpty else { return }
+        engine.setAppExcluded(key, excluded: true)
+        model.reload()
     }
 }
 
 struct SystemPage: View {
     let engine: Engine
     @ObservedObject var model: SettingsUiModel
-    @State private var counts: (Int, Int) = (0, 0)
+    @ObservedObject private var theme = ThemeEnv.shared
+    @State private var assessment: OnboardingAssessment?
+    @State private var confirmReset = false
+
+    private func refreshPermissions() {
+        let perms = engine.permissionsState()
+        assessment = OnboardingAssessment.evaluate(
+            location: AppInstallLocation.current(),
+            accessibilityGranted: perms.accessibility,
+            listenGranted: Permissions.listenEventGranted(),
+            tapAlive: perms.tap
+        )
+    }
+
+    private var permsSub: String {
+        guard let a = assessment else { return "Проверяем…" }
+        if a.allReady { return "Всё готово: доступ к вводу выдан" }
+        if a.needsRestart { return "Разрешение выдано — нужен перезапуск программы" }
+        let n = a.remainingStepsCount
+        return "Нужно действие: осталось шагов — \(n)"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(title: "Система", sub: "Буфер обмена, запуск и память")
-            PageCard {
-                Row(title: "Восстанавливать буфер обмена",
-                    sub: "Вернуть прежнее содержимое после конвертации выделения") {
-                    ToggleButton(on: model.restoreClipboard) { model.restoreClipboard.toggle() }
+        let t = theme.t
+        PageCard {
+            Row(title: "Оформление", sub: nil) {
+                ChoiceSeg(items: ["Авто", "Светлое", "Тёмное"], index: $model.themeIndex)
+            }
+            DividerW()
+            Row(title: "Запускать при входе в систему", sub: nil) {
+                ToggleButton(on: model.startWithSystem) { model.startWithSystem.toggle() }
+            }
+            DividerW()
+            Row(title: "Сохранять буфер обмена",
+                sub: "После исправления выделенного текста вернуть в буфер то, что там было") {
+                ToggleButton(on: model.restoreClipboard) { model.restoreClipboard.toggle() }
+            }
+            DividerW()
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Системные разрешения macOS").font(.system(size: 12.5)).foregroundColor(t.text)
+                    Text(permsSub)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(assessment?.allReady == true ? t.ok : t.warn)
                 }
-                DividerW()
-                Row(title: "Режим разработчика",
-                    sub: "Вести журнал решений в файл (для отладки)") {
-                    ToggleButton(on: model.devLog) { model.devLog.toggle() }
+                Spacer(minLength: 12)
+                AccentButton(title: "Проверить", accent: false, compact: true) {
+                    OnboardingWindowController.show(engine: engine)
                 }
-                DividerW()
-                Row(title: "Запускать при входе в macOS", sub: nil) {
-                    ToggleButton(on: model.startWithSystem) { model.startWithSystem.toggle() }
-                }
-                DividerW()
-                Row(title: "Забыть изученные слова",
-                    sub: "Очищает списки принятых и отменённых слов (сейчас: \(counts.1) принятых, \(counts.0) отменённых)") {
-                    HStack(spacing: 8) {
-                        AccentButton(title: "Показать", accent: false) {
-                            Engine.openInEditor(SettingsStore.dir + "/accepted.txt")
-                            Engine.openInEditor(SettingsStore.dir + "/learned.txt")
-                        }
-                        AccentButton(title: "Очистить", accent: false) {
-                            engine.forgetAllWords()
-                            counts = engine.learnedCounts
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            DividerW()
+            Row(title: "Подробный отчёт для диагностики",
+                sub: "Записывать решения программы в журнал, чтобы разобраться в ошибке") {
+                HStack(spacing: 10) {
+                    if model.devLog {
+                        AccentButton(title: "Открыть журнал", accent: false, compact: true) {
+                            Engine.openInEditor(SettingsStore.dir + "/log.txt")
                         }
                     }
+                    ToggleButton(on: model.devLog) { model.devLog.toggle() }
                 }
-                .onAppear { counts = engine.learnedCounts }
             }
         }
-    }
-}
-
-struct ExclusionsPage: View {
-    let engine: Engine
-    @ObservedObject var model: SettingsUiModel
-    @ObservedObject private var theme = ThemeEnv.shared
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(title: "Исключения", sub: "Программы, где исправление выключено")
-            PageCard {
-                Row(title: "Не исправлять в",
-                    sub: "Имена приложений через запятую: Terminal, iTerm2. Сейчас активно: \(engine.lastExternalAppName)")
-                DarkTextField(text: $model.exclusions, multiline: true)
-                    .overlay(RoundedRectangle(cornerRadius: 7)
-                        .stroke(theme.t.inputBorder))
-                    .frame(height: 64)
-                    .padding(.horizontal, 16)
-                AccentButton(title: "Добавить текущее приложение", accent: false) {
-                    let name = engine.lastExternalAppName
-                    guard !name.isEmpty else { return }
-                    let parts = model.exclusions
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    guard !parts.contains(name) else { return }
-                    model.exclusions = (parts + [name]).joined(separator: ", ")
+        HStack(spacing: 8) {
+            if confirmReset {
+                Text("Сбросить настройки? Словарь и список программ останутся.")
+                    .font(.system(size: 11))
+                    .foregroundColor(t.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                AccentButton(title: "Подтвердить сброс", accent: false, danger: true, compact: true) {
+                    confirmReset = false
+                    engine.resetSettingsToDefaults()
+                    model.reload()
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+                AccentButton(title: "Отмена", accent: false, compact: true) {
+                    confirmReset = false
+                }
+            } else {
+                AccentButton(title: "Вернуть заводские настройки…", accent: false, compact: true) {
+                    confirmReset = true
+                }
             }
+            Spacer(minLength: 8)
+            if !confirmReset {
+                AccentButton(title: "Выключить OpenSwitcher", accent: false, danger: true, compact: true) {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+        .padding(.top, 2)
+        .onAppear { refreshPermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("os.stateChanged"))) { _ in
+            refreshPermissions()
         }
     }
 }
@@ -1164,40 +1364,6 @@ struct ExclusionsPage: View {
 struct DividerW: View {
     @ObservedObject private var theme = ThemeEnv.shared
     var body: some View {
-        Rectangle().fill(theme.t.cardBorder).frame(height: 1).padding(.horizontal, 16)
-    }
-}
-
-struct Footer: View {
-    let engine: Engine
-    @ObservedObject var model: SettingsUiModel
-    @ObservedObject private var theme = ThemeEnv.shared
-    @State private var saveMessage: String?
-    @State private var saveSucceeded = false
-
-    var body: some View {
-        let t = theme.t
-        HStack(spacing: 10) {
-            Text("OpenSwitcher 1.3.2 · Ru ⇄ En")
-                .font(.system(size: 10))
-                .foregroundColor(t.dim)
-            Spacer()
-            if let saveMessage {
-                Text(saveMessage)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(saveSucceeded ? t.ok : t.danger)
-            }
-            AccentButton(title: "Сбросить", accent: false) {
-                saveMessage = nil
-                model.load(Settings(), refreshBaseline: false)
-            }
-            AccentButton(title: "Сохранить", accent: true) {
-                saveSucceeded = applySettingsFromModel(engine: engine, model: model)
-                saveMessage = saveSucceeded ? "Сохранено" : "Не удалось сохранить"
-            }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 52)
-        .background(t.bg)
+        Rectangle().fill(theme.t.cardBorder).frame(height: 1).padding(.horizontal, 14)
     }
 }
