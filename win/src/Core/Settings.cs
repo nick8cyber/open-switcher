@@ -60,9 +60,17 @@ namespace OpenSwitcher.Core
 
     public static class SettingsStore
     {
+        /// <summary>v1.4.0 (§24.4): переопределение каталога настроек/словарей для изолированных
+        /// SelfTest/UITest. Непустое значение подменяет реальный каталог пользователя.</summary>
+        public static string OverrideDir;
+
         public static string Dir
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenSwitcher"); }
+            get
+            {
+                if (!string.IsNullOrEmpty(OverrideDir)) return OverrideDir;
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenSwitcher");
+            }
         }
 
         private static string FilePath
@@ -234,11 +242,13 @@ namespace OpenSwitcher.Core
             }
         }
 
-        public static void Save(Settings s)
+        /// <summary>dir: явный каталог записи (поэкземплярный Engine._storageDir); null — SettingsStore.Dir.</summary>
+        public static void Save(Settings s, string dir = null)
         {
             try
             {
-                Directory.CreateDirectory(Dir);
+                string targetDir = string.IsNullOrEmpty(dir) ? Dir : dir;
+                Directory.CreateDirectory(targetDir);
                 var sb = new StringBuilder();
                 sb.AppendLine("FixOnEnter=" + (s.FixOnEnter ? "1" : "0"));
                 sb.AppendLine("AutoConvertOnWordEnd=" + (s.AutoConvertOnWordEnd ? "1" : "0"));
@@ -270,7 +280,7 @@ namespace OpenSwitcher.Core
                 sb.AppendLine("Exclusions=" + s.Exclusions);
                 sb.AppendLine("ThemeMode=" + s.ThemeMode);
                 sb.AppendLine("DefaultsV=" + s.DefaultsV);
-                File.WriteAllText(FilePath, sb.ToString());
+                File.WriteAllText(Path.Combine(targetDir, "settings.ini"), sb.ToString());
             }
             catch (Exception) { }
         }

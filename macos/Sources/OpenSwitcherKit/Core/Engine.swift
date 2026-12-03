@@ -4,6 +4,33 @@ import ApplicationServices
 import CoreGraphics
 import QuartzCore
 
+/// v1.4.0 (§24.4): последняя замена для карточки поповера меню-бара.
+/// `wordToBan` — одиночное набранное слово без `retroPrefix` (nil для многословных флипов);
+/// `canUndo` — была ли поставлена точка отката (`undoPending`): false для `FixOnEnter`,
+/// `!injOk` и конвертации выделения.
+public struct LastConversion: Equatable {
+    public let from: String
+    public let to: String
+    public let wordToBan: String?
+    public let canUndo: Bool
+    public let at: Date
+    public let wasAuto: Bool
+    public var undone: Bool
+    public var addedToStopList: Bool
+
+    public init(from: String, to: String, wordToBan: String?, canUndo: Bool, at: Date = Date(),
+                wasAuto: Bool, undone: Bool = false, addedToStopList: Bool = false) {
+        self.from = from
+        self.to = to
+        self.wordToBan = wordToBan
+        self.canUndo = canUndo
+        self.at = at
+        self.wasAuto = wasAuto
+        self.undone = undone
+        self.addedToStopList = addedToStopList
+    }
+}
+
 /// Сердце программы: неблокирующий `CGEventTap`, буфер слова, детект неверной
 /// раскладки, конвейерная инжекция исправлений (`injectorQueue`), самообучение
 /// и безопасный откат автозамен.
@@ -90,8 +117,11 @@ public final class Engine {
 
     private var layoutRefreshTimer: Timer?
 
-    // точка отката последней замены
-    private var undoPending = false
+    // точка отката последней замены. Сброс в false обнуляет `_undoAppPid` (§24.4 п.4):
+    // возврат фокуса в приложение отката сохраняет точку, только пока она жива.
+    private var undoPending = false {
+        didSet { if !undoPending && oldValue { setUndoAppPid(0) } }
+    }
     private var undoFromAuto = false       // true = точка поставлена АВТО-конвертацией (для авто-отказа по Cmd+Z / Option-тапу)
     private var autoRejectEligible = false // Запрет №7: выживает ТОЛЬКО для мгновенного Cmd+Z без промежуточного ввода
     private var undoText = ""
@@ -146,7 +176,26 @@ public final class Engine {
     private var procCache: [pid_t: (proc: String, exec: String, bundle: String)] = [:]
     private var axObserver: AXObserver?
     private var axObservedPid: pid_t = 0
-    private var lastFocusedElementHash: CFHashCode = 0
+    private var lastFocusedElementHash: CFHashCode = 0   // только main
+    private var lastFocusedWindowHash: CFHashCode = 0    // только main
+
+    // v1.4.0 (§24.4): внешнее приложение для карточки поповера и исключений (под stateLock)
+    private var _lastExternalDisplayName = ""
+    private var _lastExternalExec = ""
+    private var _lastExternalPid: pid_t = 0
+    private var _lastExternalBundle = ""
+    /// pid приложения живой точки отката (0 — точки нет); под stateLock, читается с main.
+    private var _undoAppPid: pid_t = 0
+    /// Экранные прямоугольники своего UI (статус-кнопка и поповер) в Quartz-координатах.
+    private var _protectedUiRects: [CGRect] = []
+    /// Последняя замена для UI (под stateLock).
+    private var _lastConversion: LastConversion?
+
+    /// Рабочий каталог экземпляра (фиксируется при init; §24.4 п.1) — все пути движка
+    /// и асинхронные записи `ioQueue` используют только его.
+    private let storageDir: String = SettingsStore.dir
+    private let hooksInstalled: Bool
+    private let manageAutostart: Bool
 
     private var _uiSettingsActive = false
     private var _sandboxFocused = false
@@ -182,8 +231,13 @@ public final class Engine {
 
     static let ms: () -> TimeInterval = { CACurrentMediaTime() }
 
-    public init(_ settings: Settings) {
+    /// `installHooks == false` (SelfTest/UITest): без CGEventTap, таймера раскладки,
+    /// подписок NSWorkspace/AX и онбординга. `manageAutostart == false`: сброс настроек
+    /// не трогает LaunchAgent.
+    public init(_ settings: Settings, installHooks: Bool = true, manageAutostart: Bool = true) {
         _s = settings
+        hooksInstalled = installHooks
+        self.manageAutostart = manageAutostart
         _exclusionList = Engine.parseExclusions(settings.exclusions)
         _ = WordDict.ruBig
         _ = WordDict.enBig
@@ -191,6 +245,7 @@ public final class Engine {
         _ = LanguageTables.possibleWord("тест", 0)
         _ = LanguageTables.possibleWord("test", 1)
         loadLearned()
+        guard installHooks else { return }
         startLayoutRefreshTimer()
         if ProcessInfo.processInfo.environment["OS_DISABLE_TAP"] != "1" {
             startTap()
@@ -381,10 +436,34 @@ public final class Engine {
     }
 
     public var currentAppName: String { fgProc }
+    /// Основной ключ внешнего приложения для `exclusions` (как в `isExcludedHere`).
     public var lastExternalAppName: String {
         stateLock.lock()
         defer { stateLock.unlock() }
         return _lastExternalProc.isEmpty ? _fgProc : _lastExternalProc
+    }
+    /// Человеческое имя (`localizedName` без `.app`) для карточки поповера.
+    public var lastExternalAppDisplayName: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if !_lastExternalDisplayName.isEmpty { return _lastExternalDisplayName }
+        return _lastExternalProc.isEmpty ? _fgProc : _lastExternalProc
+    }
+    /// Имя исполняемого файла без `.app` в нижнем регистре.
+    public var lastExternalAppExec: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastExternalExec
+    }
+    public var lastExternalAppPid: pid_t {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastExternalPid
+    }
+    public var lastExternalAppBundleId: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastExternalBundle
     }
 
     public var learnedCounts: (rejected: Int, accepted: Int) {
@@ -469,7 +548,7 @@ public final class Engine {
     }
 
     private var onboardingAllowed: Bool {
-        ProcessInfo.processInfo.environment["OS_DISABLE_TAP"] != "1"
+        hooksInstalled && ProcessInfo.processInfo.environment["OS_DISABLE_TAP"] != "1"
     }
 
     // ------------------------------------------------------- фильтрация событий тапа
@@ -504,7 +583,7 @@ public final class Engine {
         if event.getIntegerValueField(TextConverter.userField) == TextConverter.selfMagic {
             return Unmanaged.passUnretained(event)
         }
-        if consumeSessionReset() { resetSession() }
+        drainSessionReset()
 
         // 2) Чужая синтетика (сторонние утилиты, автозаполнение паролей, текстовые экспандеры):
         //    у реального HID-ввода eventSourceUnixProcessID == 0.
@@ -562,7 +641,7 @@ public final class Engine {
         case .flagsChanged:
             if !onFlagsChanged(event) { return nil }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            onMouseDown()
+            onMouseDown(event)
         default: break
         }
         return Unmanaged.passUnretained(event)
@@ -599,21 +678,54 @@ public final class Engine {
 
     private let resetLock = NSLock()
     private var pendingResetFlag = false
+    private var pendingResetPreserveUndo = false
 
-    private func requestSessionReset() {
+    /// `preserveUndo == true` (переход в свой UI / возврат фокуса в приложение отката):
+    /// чистим буфер и ретро-кандидата, но сохраняем точку отката. Несколько запросов
+    /// до дренажа объединяются через `&&`: цепочка `A -> B (false) -> поповер (true)`
+    /// без HID-событий всё равно сбрасывает откат (§24.4 п.4).
+    private func requestSessionReset(preserveUndo: Bool = false) {
         resetLock.lock()
-        pendingResetFlag = true
+        if pendingResetFlag {
+            pendingResetPreserveUndo = pendingResetPreserveUndo && preserveUndo
+        } else {
+            pendingResetFlag = true
+            pendingResetPreserveUndo = preserveUndo
+        }
         resetLock.unlock()
     }
 
-    private func consumeSessionReset() -> Bool {
+    private func consumeSessionReset() -> (pending: Bool, preserveUndo: Bool) {
         resetLock.lock()
         defer { resetLock.unlock() }
-        if pendingResetFlag { pendingResetFlag = false; return true }
-        return false
+        if pendingResetFlag {
+            pendingResetFlag = false
+            let preserve = pendingResetPreserveUndo
+            pendingResetPreserveUndo = false
+            return (true, preserve)
+        }
+        return (false, false)
     }
 
-    private func resetSession() {
+    /// Только на потоке тапа (или inline без тапа).
+    private func drainSessionReset() {
+        let r = consumeSessionReset()
+        if r.pending { resetSession(preserveUndo: r.preserveUndo) }
+    }
+
+    private func setUndoAppPid(_ pid: pid_t) {
+        stateLock.lock()
+        _undoAppPid = pid
+        stateLock.unlock()
+    }
+
+    private func currentUndoAppPid() -> pid_t {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _undoAppPid
+    }
+
+    private func resetSession(preserveUndo: Bool = false) {
         if buf.count > 0 { lastWord = buf.snapshot() }
         lastWordSepKey = 0
         lastWordApp = 0
@@ -624,9 +736,11 @@ public final class Engine {
         anyKeySinceShift = true
         tapAlone = false
         optTapVk = 0
-        undoPending = false
         autoRejectEligible = false
-        undoTailBroken = true
+        if !preserveUndo {
+            undoPending = false
+            undoTailBroken = true
+        }
         gapActive = false
         gapLayout = nil
         if !(autoLocked && Engine.ms() - autoLockedAt < 10) {
@@ -645,7 +759,17 @@ public final class Engine {
         PasswordGuard.forceRefreshOnMain()
         guard alwaysReset || (fgApp != 0 && prevApp != 0 && prevApp != fgApp) else { return }
         bumpInjectionEpoch()
-        requestSessionReset()
+        // §24.4 п.4: свой UI (поповер/настройки) и возврат фокуса в приложение отката
+        // не разрушают точку отката; переход в ДРУГОЕ внешнее приложение — сбрасывает.
+        let undoPid = currentUndoAppPid()
+        let curApp = fgApp
+        if fgIsOwnApp || (undoPid != 0 && curApp == undoPid) {
+            requestSessionReset(preserveUndo: true)
+        } else {
+            setUndoAppPid(0)
+            requestSessionReset(preserveUndo: false)
+        }
+        notifyStateChanged()
     }
 
     private func syncForegroundFromWorkspace() {
@@ -656,6 +780,8 @@ public final class Engine {
         let isOwn = bundle == "com.openswitcher.app" || bundle.hasPrefix("com.openswitcher")
         var name: String
         var exec: String
+        var display = front?.localizedName ?? ""
+        if display.lowercased().hasSuffix(".app") { display.removeLast(4) }
         if let cached = procCache[appPid], !cached.proc.isEmpty {
             name = cached.proc
             exec = cached.exec
@@ -678,9 +804,17 @@ public final class Engine {
         _fgExec = exec
         _fgBundle = bundle
         _fgIsOwnApp = isOwn
-        if !isOwn && !name.isEmpty { _lastExternalProc = name }
+        if !isOwn && !name.isEmpty {
+            _lastExternalProc = name
+            _lastExternalDisplayName = display.isEmpty ? name : display
+            _lastExternalExec = exec
+            _lastExternalPid = appPid
+            _lastExternalBundle = bundle
+        }
         stateLock.unlock()
-        installAxObserverOnMain(for: appPid)
+        // §24.4 п.4: временный фокус своего UI НЕ сносит AXObserver целевого приложения —
+        // при возврате в то же окно и поле точка отката не сбрасывается.
+        if !isOwn { installAxObserverOnMain(for: appPid) }
     }
 
     /// Подписка на смену активного окна и поля ввода внутри переднего приложения
@@ -698,8 +832,13 @@ public final class Engine {
             LayoutService.refreshOnMain()
             PasswordGuard.forceRefreshOnMain()
             if notif == (kAXFocusedWindowChangedNotification as String) {
-                me.bumpInjectionEpoch()
-                me.requestSessionReset()
+                // возврат в то же окно (после поповера) — не смена окна
+                let wh = CFHash(element)
+                if wh != me.lastFocusedWindowHash {
+                    me.lastFocusedWindowHash = wh
+                    me.bumpInjectionEpoch()
+                    me.requestSessionReset()
+                }
             } else if notif == (kAXFocusedUIElementChangedNotification as String) {
                 let h = CFHash(element)
                 if h != me.lastFocusedElementHash {
@@ -714,12 +853,38 @@ public final class Engine {
         }, &obs)
         guard err == .success, let observer = obs else { return }
         let axApp = AXUIElementCreateApplication(pid)
+        refreshFocusHashesOnMain(axApp: axApp)
         let ptr = Unmanaged.passUnretained(self).toOpaque()
         AXObserverAddNotification(observer, axApp, kAXFocusedWindowChangedNotification as CFString, ptr)
         AXObserverAddNotification(observer, axApp, kAXFocusedUIElementChangedNotification as CFString, ptr)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         axObserver = observer
         axObservedPid = pid
+    }
+
+    /// Снимает хэши активного окна и фокусного элемента приложения (только main).
+    private func refreshFocusHashesOnMain(axApp: AXUIElement) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        AXUIElementSetMessagingTimeout(axApp, 0.05)
+        var win: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &win) == .success,
+           let w = win {
+            lastFocusedWindowHash = CFHash(w)
+        }
+        var el: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &el) == .success,
+           let e = el {
+            lastFocusedElementHash = CFHash(e)
+        }
+    }
+
+    /// Вызывается с потока тапа при постановке точки отката: AX-вызовы — строго на main async.
+    private func scheduleFocusHashRefresh(pid: pid_t) {
+        guard hooksInstalled, pid > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.axObservedPid == pid, self.axObserver != nil else { return }
+            self.refreshFocusHashesOnMain(axApp: AXUIElementCreateApplication(pid))
+        }
     }
 
     private func teardownAxObserverOnMain() {
@@ -1175,17 +1340,18 @@ public final class Engine {
             if undoPending { undoPending = false; undoTailBroken = true }
         }
 
-        // Cmd+Z сразу после автозамены — юзер отменил нашу автозамену стандартным Undo:
-        // заносим слово в rejected, включаем кулдаун 5 с и показываем плашку (Запрет №7)
+        // global / manual hotkeys + tap keys — игнорируем key-autorepeat при удержании (P2-5)
+        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+        // v1.4.0 (§24.2): мгновенный Cmd+Z сразу после автозамены — полный откат движком
+        // (текст + исходная раскладка + слово в rejected, Запрет №7), физический Cmd+Z глотаем.
+        // Иначе Cmd+Z прозрачно уходит в приложение и ломает точку отката.
         if m.cmd && !shift && !m.alt && !m.ctrl && code == KeyCodeMap.ansiCode(ofLatin: "z") {
-            if undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken && keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 {
-                let bad = undoText
-                logLine("auto-reject via Cmd+Z: '\(bad)'")
-                rememberRejected(bad)
-                removeAccepted(bad)
-                noFlipUntil = now + 5.0
-                undoPending = false
-                fireInfo("Отменено: \(bad) · больше не исправлять")
+            if !isAutoRepeat && undoPending && undoFromAuto && autoRejectEligible && !undoTailBroken &&
+                keysSinceUndoPoint == 0 && (now - undoAt) < 8.0 && undoBlockReason() == nil {
+                logLine("auto-reject via Cmd+Z: full undo '\(undoText)'")
+                undoLastConversionOnTap(fromCmdZ: true)
+                return false
             }
             autoRejectEligible = false
             if undoPending { undoTailBroken = true }
@@ -1193,9 +1359,6 @@ public final class Engine {
 
         anyKeySinceShift = true
         tapAlone = false
-
-        // global / manual hotkeys + tap keys — игнорируем key-autorepeat при удержании (P2-5)
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
         // глобальный тумблер паузы
         if !isAutoRepeat && s.hotAutoToggleVk != 0 && matchHot(codeEvent: code, event, vkHot: s.hotAutoToggleVk, modsHot: s.hotAutoToggleMods) {
@@ -1574,8 +1737,13 @@ public final class Engine {
         return true
     }
 
-    private func onMouseDown() {
+    private func onMouseDown(_ event: CGEvent) {
         PasswordGuard.notifyActivity()
+        // §24.4 п.4: клик по статус-кнопке/поповеру не ломает точку отката
+        let loc = event.location
+        stateLock.lock()
+        let inOwnUi = _protectedUiRects.contains(where: { $0.contains(loc) })
+        stateLock.unlock()
         bumpInputSeq()
         bumpInjectionEpoch()
         gapActive = false
@@ -1591,21 +1759,28 @@ public final class Engine {
         prevSingle = nil
         lastSpaceTextTick = 0
         boundaryClean = true
-        keysSinceUndoPoint += 1
         autoRejectEligible = false
+        if inOwnUi { return }
+        keysSinceUndoPoint += 1
         if undoPending { undoTailBroken = true }
     }
 
     // ------------------------------------------------------------------ потоки и AX-проверка экрана
 
+    /// Выполняет `body` на потоке тапа. Перед телом дренирует отложенный сброс сессии
+    /// (§24.4 п.4: `undoRecentFromUi`/`banRecentWordFromUi` читают уже актуальный `undoPending`).
     private func performOnTapThread(_ body: @escaping () -> Void) {
-        if CFRunLoopGetCurrent() === tapRunLoop {
+        let run: () -> Void = { [weak self] in
+            self?.drainSessionReset()
             body()
+        }
+        if CFRunLoopGetCurrent() === tapRunLoop {
+            run()
         } else if let rl = tapRunLoop {
-            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { body() }
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) { run() }
             CFRunLoopWakeUp(rl)
         } else {
-            body()
+            run()
         }
     }
 
@@ -1787,6 +1962,13 @@ public final class Engine {
         guard keys.count >= 2 && keys.count <= 5 else { return false }
         return keys.allSatisfy { $0.shift && !$0.caps && KeyCodeMap.letters[$0.code] != nil }
     }
+
+    /// v1.4.0 (§24.1): закрытый белый список русских слов, которые реально набирают с зажатым
+    /// Shift (ALL_CAPS). Только они пробивают ворота `isAllCapsAcronym` (вместо всего ядра RU:
+    /// 'LTV' → «ДЕМ», 'KYB' → «ЛНИ» больше не конвертируются).
+    public static let ruShiftCapsAllowed: Set<String> = [
+        "что", "нет", "как", "кто", "где", "все", "всё", "так", "тут", "там", "уже", "еще", "ещё", "или", "пока", "давай", "срочно", "важно", "стоп", "хватит", "ладно", "точно", "можно", "нужно", "зачем", "почему", "когда", "куда", "привет"
+    ]
 
     // ------------------------------------------------------------------ авто-конвертация слова
 
@@ -1970,6 +2152,14 @@ public final class Engine {
         keysSinceUndoPoint = 0
         undoTail.removeAll()
         undoTailBroken = false
+        if undoPending {
+            setUndoAppPid(undoApp)
+            scheduleFocusHashRefresh(pid: undoApp)
+        }
+        // §24.4 п.2: canUndo = undoPending (false для FixOnEnter и !injOk); wordToBan — без retroPrefix
+        let lcCanUndo = undoPending
+        let lcWordToBan = cur.text.lowercased()
+        let lcWasAuto = !manual
 
         // Асинхронная инжекция на serial-очереди (0 мс блокировки потока тапа!)
         inFlightInjections += 1
@@ -2025,6 +2215,9 @@ public final class Engine {
                     TextConverter.sendUnicode(sentSep)
                 }
                 self.fireConverted(retroPrefix + cur.text, retroText + finalTargetText)
+                // §24.4 п.2: только после прохождения экран-гейта и реальной инжекции
+                self.setLastConversion(LastConversion(from: retroPrefix + cur.text, to: retroText + finalTargetText,
+                                                      wordToBan: lcWordToBan, canUndo: lcCanUndo, wasAuto: lcWasAuto))
             }
             if let bl = targetSwitchLayout {
                 self.switchLayoutOnMain(bl, source: "convert")
@@ -2256,12 +2449,13 @@ public final class Engine {
             pass = true
         }
 
-        // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
-        // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
+        // P2-3 / v1.4.0 §24.1: аббревиатуры (TV, API, SQL, LTV, KYB) защищаем; русские слова в
+        // ALL_CAPS без английских гласных ("aeiou", БЕЗ 'y': Y = Н, YTN -> НЕТ) разрешаем
+        // к автоконвертации ТОЛЬКО по закрытому списку ruShiftCapsAllowed (XNJ -> ЧТО, YTN -> НЕТ)
         if !manual && curLang == 1 && isAllCapsAcronym(word) {
             let hasEnVowel = curCore.lowercased().contains(where: { "aeiou".contains($0) })
             let isRuCapsWord = word.count >= 3 && bestLang == 0 && !hasEnVowel &&
-                d.fuzzy == nil && !curInAnyDict && WordDict.hasCore(bestCore, 0)
+                d.fuzzy == nil && !curInAnyDict && ruShiftCapsAllowed.contains(bestCore.lowercased())
             if !isRuCapsWord {
                 d.reason = "all-caps acronym ('\(curText)')"
                 return d
@@ -2489,21 +2683,23 @@ public final class Engine {
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            SettingsStore.save(next)
+            SettingsStore.save(next, dir: self.storageDir)
             self.apply(next)
+            NotificationCenter.default.post(name: Notification.Name("os.paused"), object: nil)
+            self.notifyStateChanged()
         }
         fireInfo(paused ? "Автоисправление выключено" : "Автоисправление включено")
     }
 
     // ------------------------------------------------------------------ откат (Undo) и ручной флип
 
-    private func undoBlockReason() -> String? {
+    private func undoBlockReason(maxAge: TimeInterval = 15.0) -> String? {
         if !undoPending { return "nothing pending" }
         if undoTailBroken { return "tail broken" }
         updateForeground()
         if undoApp != fgApp { return "other window" }
         let age = Engine.ms() - undoAt
-        if age < 0 || age > 15 { return "stale" }
+        if age < 0 || age > maxAge { return "stale" }
         return nil
     }
 
@@ -2520,10 +2716,19 @@ public final class Engine {
         performOnTapThread { [weak self] in self?.undoLastConversionOnTap() }
     }
 
-    private func undoLastConversionOnTap() {
-        if let block = undoBlockReason() {
+    /// Откат последней замены (Break / хоткей / Option-тап / Cmd+Z / UI поповера).
+    /// - `fromCmdZ`: при несовпадении AX-хвоста не показываем отказ и не теряем нажатие —
+    ///   пробрасываем синтетический Cmd+Z в приложение (§24.2).
+    /// - `skipLearn`: не писать слово в `learned.txt` («Возвращено: …»).
+    /// - `maxAge`: окно жизни точки отката (UI — 30 с).
+    /// - `fromUi` / `silentOnBlock`: текст ошибки для поповера / тихий отказ.
+    private func undoLastConversionOnTap(fromCmdZ: Bool = false, skipLearn: Bool = false, maxAge: TimeInterval = 15.0,
+                                         fromUi: Bool = false, silentOnBlock: Bool = false) {
+        if let block = undoBlockReason(maxAge: maxAge) {
             logLine("undo skip: \(block)")
-            fireInfo(Engine.undoBlockMessage(block))
+            if !silentOnBlock {
+                fireInfo(fromUi ? "Нельзя вернуть: текст или окно изменились" : Engine.undoBlockMessage(block))
+            }
             return
         }
 
@@ -2534,21 +2739,26 @@ public final class Engine {
         let ul = undoLayout
         let learned = undoText
         let wasAuto = undoFromAuto
+        let learn = wasAuto && !skipLearn
 
         prevSingle = nil
         undoPending = false
         autoRejectEligible = false
+        if fromCmdZ { noFlipUntil = Engine.ms() + 5.0 }
 
         inFlightInjections += 1
         let capturedEpoch = injectionEpoch
         injectorQueue.async { [weak self] in
             guard let self = self else { return }
-            if self.injectionEpoch != capturedEpoch {
-                self.logLine("undo cancel-inject: навигация/клик до начала инжекции")
+            let finishInFlight = {
                 self.performOnTapThread { [weak self] in
                     guard let self = self else { return }
                     self.inFlightInjections = max(0, self.inFlightInjections - 1)
                 }
+            }
+            if self.injectionEpoch != capturedEpoch {
+                self.logLine("undo cancel-inject: навигация/клик до начала инжекции")
+                finishInFlight()
                 return
             }
             // P0-7: AX-гейт перед откатом — не стирать чужой текст при рассинхроне каретки
@@ -2556,19 +2766,26 @@ public final class Engine {
                 let gate = self.verifyTailForManualAction(expectedScreenTail)
                 if self.injectionEpoch != capturedEpoch {
                     self.logLine("undo cancel-inject: навигация/клик во время AX-проверки")
-                    self.performOnTapThread { [weak self] in
-                        guard let self = self else { return }
-                        self.inFlightInjections = max(0, self.inFlightInjections - 1)
-                    }
+                    finishInFlight()
                     return
                 }
                 if gate.available && !gate.matches {
                     self.logLine("undo REFUSED: у каретки '\(gate.actual)' вместо '\(expectedScreenTail)'")
-                    self.fireInfo("У курсора другой текст — отмена пропущена")
-                    self.performOnTapThread { [weak self] in
-                        guard let self = self else { return }
-                        self.inFlightInjections = max(0, self.inFlightInjections - 1)
+                    if fromCmdZ {
+                        // §24.2: нажатие юзера не теряем — отдаём приложению его собственный Undo
+                        // (синтетика с selfMagic проходит сквозь тап). Запрет №7: явный Cmd+Z → rejected.
+                        TextConverter.sendCombo(keyCode: KeyCodeMap.ansiCode(ofLatin: "z"), mods: HK.CMD)
+                        if learn {
+                            self.rememberRejected(learned)
+                            self.removeAccepted(learned)
+                            self.markLastConversion(undone: false, addedToStopList: true)
+                            self.fireInfo("Отменено: \(learned) · больше не исправлять")
+                        }
+                    } else if !silentOnBlock {
+                        self.fireInfo(fromUi ? "Нельзя вернуть: текст или окно изменились"
+                                             : "У курсора другой текст — отмена пропущена")
                     }
+                    finishInFlight()
                     return
                 }
             }
@@ -2579,11 +2796,13 @@ public final class Engine {
                 self.switchLayoutOnMain(targetL, source: "undo")
                 self.verifySwitch(target: targetL)
             }
-            if wasAuto {
+            if learn {
                 self.rememberRejected(learned)
                 self.removeAccepted(learned)
             }
-            self.fireInfo(wasAuto ? "Отменено: \(restore) · больше не исправлять" : "Возвращено: \(restore)")
+            // §24.4 п.3: undone/addedToStopList — строго после прохождения AX-гейта
+            self.markLastConversion(undone: true, addedToStopList: learn)
+            self.fireInfo(learn ? "Отменено: \(restore) · больше не исправлять" : "Возвращено: \(restore)")
             self.performOnTapThread { [weak self] in
                 guard let self = self else { return }
                 let now = Engine.ms()
@@ -2608,7 +2827,7 @@ public final class Engine {
         accepted.removeAll()
         learnedLock.unlock()
         ioQueue.async {
-            try? FileManager.default.createDirectory(atPath: SettingsStore.dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(atPath: self.storageDir, withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: self.learnedPath, contents: nil)
             FileManager.default.createFile(atPath: self.acceptedPath, contents: nil)
         }
@@ -2741,6 +2960,8 @@ public final class Engine {
         keysSinceUndoPoint = 0
         undoTail.removeAll()
         undoTailBroken = false
+        setUndoAppPid(undoApp)
+        scheduleFocusHashRefresh(pid: undoApp)
 
         lastWord = word
         lastWordAt = undoAt
@@ -2796,6 +3017,8 @@ public final class Engine {
                 self.verifySwitch(target: bl)
             }
             self.fireConverted(fromText, toText)
+            self.setLastConversion(LastConversion(from: fromText, to: toText, wordToBan: fromText.lowercased(),
+                                                  canUndo: true, wasAuto: false))
 
             self.performOnTapThread { [weak self] in
                 guard let self = self else { return }
@@ -2863,9 +3086,10 @@ public final class Engine {
                     _ = self.forceConvertWord(self.lastWord, trailSepKey: 0, skipRejected: true, skipLearn: true)
                     return
                 }
-                self.logLine("caramba-flip: select-left fallback")
-                TextConverter.sendCombo(keyCode: 0x7B /* Left */, mods: HK.ALT | HK.SHIFT)
-                self.beginFixSelection(fromFixWord: true)
+                // §24.3: в браузерах/Electron AX-выделение бывает пустым при живом выделении —
+                // сначала чистый Cmd+C (4 тика), и лишь без выделения — Option+Shift+Left
+                self.logLine("caramba-flip: cmd+c probe, then select-left fallback")
+                self.beginFixSelection(fromFixWord: false, fallbackSelectLeft: true)
             }
         }
     }
@@ -2914,10 +3138,12 @@ public final class Engine {
     private var selSnapshot: PasteboardSnapshot?
     private var selBaseSeq = 0
     private var selStartInputSeq: UInt64 = 0
+    /// §24.3: режим «сначала чистый Cmd+C, затем Option+Shift+Left» (Option-тап без AX-выделения).
+    private var selFallbackSelectLeft = false
     private var pendingRestoreSnapshot: PasteboardSnapshot?
     private var pendingRestorePasteSeq = 0
 
-    public func beginFixSelection(fromFixWord: Bool) {
+    public func beginFixSelection(fromFixWord: Bool, fallbackSelectLeft: Bool = false) {
         updateForeground()
         let app = fgApp
         let startInputSeq = currentInputSeq
@@ -2925,6 +3151,7 @@ public final class Engine {
             guard let self = self else { return }
             self.selApp = app
             self.selFromFixWord = fromFixWord
+            self.selFallbackSelectLeft = fallbackSelectLeft
             self.selRetried = false
             self.selStartInputSeq = startInputSeq
             let snap: PasteboardSnapshot
@@ -2979,6 +3206,39 @@ public final class Engine {
         let text = TextConverter.getClipboardTextOnMain() ?? ""
         let seqChanged = curSeq != selBaseSeq
         selTries += 1
+
+        // §24.3: Option-тап без AX-выделения — сначала чистый Cmd+C по живому выделению
+        // (4 тика = 200 мс); пустой line-copy редакторов кода выделением не считается.
+        if selFallbackSelectLeft {
+            let copied = seqChanged && !text.isEmpty
+            if !copied && selTries < 4 { return }
+            let lineCopy = copied && Engine.isEmptySelectionLineCopyOnMain(text)
+            if !copied || lineCopy {
+                selTimer?.invalidate()
+                selTimer = nil
+                if seqChanged, let snap = selSnapshot, s.restoreClipboard {
+                    TextConverter.restorePasteboardOnMain(snap, expectedChangeCount: curSeq)
+                }
+                guard currentInputSeq == selStartInputSeq else {
+                    logLine("sel REFUSED: ввод пользователя во время пробного Cmd+C")
+                    selFallbackSelectLeft = false
+                    selSnapshot = nil
+                    return
+                }
+                logLine(lineCopy ? "sel: empty-selection line copy -> select-left" : "sel: no selection -> select-left")
+                selFallbackSelectLeft = false
+                selFromFixWord = true
+                selPhase = 0
+                selTries = 0
+                selBaseSeq = TextConverter.clipboardChangeCountOnMain()
+                TextConverter.targetPid = selApp
+                TextConverter.sendCombo(keyCode: 0x7B /* Left */, mods: HK.ALT | HK.SHIFT)
+                restartSelTimerOnMain()
+                return
+            }
+            selFallbackSelectLeft = false
+        }
+
         if (!seqChanged || text.isEmpty) && selTries < 16 { return }
         selTimer?.invalidate()
         selTimer = nil
@@ -3028,7 +3288,12 @@ public final class Engine {
         }
 
         let converted = CharMaps.mapText(text, toRu: lang == 1)
-        if let liveSel = PasswordGuard.selectedText(), liveSel != text {
+        // §24.3: отказ только при НЕПУСТОМ расхождении (пустой AX браузеров и хвостовой
+        // пробел Smart Copy вставку не блокируют)
+        let textTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let liveSel = PasswordGuard.selectedText(),
+           case let liveTrim = liveSel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveTrim.isEmpty, liveTrim != textTrim {
             logLine("sel REFUSED: выделение изменилось ('\(liveSel.prefix(20))' != '\(text.prefix(20))')")
             deselectIfOursOnMain()
             if let snap = selSnapshot, s.restoreClipboard {
@@ -3085,14 +3350,308 @@ public final class Engine {
         }
         selSnapshot = nil
 
-        if converted != text { fireConverted(text, converted) }
-        else { fireInfo("Раскладка уже верная") }
+        if converted != text {
+            fireConverted(text, converted)
+            // §24.4 п.2: однострочное выделение <= 60 символов — в карточку поповера
+            if text.count <= 60 && !text.contains(where: { $0.isNewline }) {
+                let single = !trimmedSel.isEmpty && !trimmedSel.contains(where: { $0.isWhitespace })
+                setLastConversion(LastConversion(from: text, to: converted,
+                                                 wordToBan: single ? trimmedSel.lowercased() : nil,
+                                                 canUndo: false, wasAuto: false))
+            }
+        } else { fireInfo("Раскладка уже верная") }
+    }
+
+    /// Маркеры «копирования строки без выделения» редакторов кода (VS Code/Cursor,
+    /// Sublime, JetBrains) или хвостовой перевод строки — это не выделение (§24.3).
+    private static func isEmptySelectionLineCopyOnMain(_ text: String) -> Bool {
+        if let last = text.unicodeScalars.last, last == "\n" || last == "\r" { return true }
+        let pb = NSPasteboard.general
+        let types = pb.types ?? []
+        for t in types {
+            let raw = t.rawValue
+            if raw == "com.sublimetext.fullLine" || raw == "com.jetbrains.emptySelection" { return true }
+            if raw == "vscode-editor-data" {
+                let payload = pb.string(forType: t)
+                    ?? pb.data(forType: t).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let compact = payload.filter { !$0.isWhitespace }
+                if compact.contains("\"isFromEmptySelection\":true") { return true }
+            }
+        }
+        return false
+    }
+
+
+    // ------------------------------------------------------------------ v1.4.0: публичный UI API (§24.4)
+
+    /// Последняя замена для карточки поповера (потокобезопасно).
+    public var lastConversion: LastConversion? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastConversion
+    }
+
+    private func setLastConversion(_ lc: LastConversion) {
+        stateLock.lock()
+        _lastConversion = lc
+        stateLock.unlock()
+        notifyStateChanged()
+    }
+
+    private func markLastConversion(undone: Bool, addedToStopList: Bool) {
+        stateLock.lock()
+        if _lastConversion != nil {
+            if undone { _lastConversion!.undone = true }
+            if addedToStopList { _lastConversion!.addedToStopList = true }
+        }
+        stateLock.unlock()
+        notifyStateChanged()
+    }
+
+    /// Уведомление UI: строго на main (`os.stateChanged`).
+    public func notifyStateChanged() {
+        let post = { NotificationCenter.default.post(name: Notification.Name("os.stateChanged"), object: nil) }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
+    }
+
+    /// Экранные AppKit-прямоугольники своего UI (статус-кнопка, поповер). Конвертируются в
+    /// Quartz-координаты (начало — левый верхний угол основного экрана) и хранятся под stateLock.
+    public func setProtectedUiRects(_ rects: [CGRect]) {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let cg = rects.map { r in
+            CGRect(x: r.origin.x, y: primaryHeight - r.maxY, width: r.width, height: r.height)
+        }
+        stateLock.lock()
+        _protectedUiRects = cg
+        stateLock.unlock()
+    }
+
+    /// Дождаться всех отложенных записей `ioQueue` (SelfTest — до удаления tmpDir).
+    public func flushIoForTesting() {
+        ioQueue.sync {}
+    }
+
+    // ---- исключения приложений
+
+    private static func normalizeAppKey(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public func isAppExcluded(_ idOrName: String) -> Bool {
+        let key = Engine.normalizeAppKey(idOrName)
+        guard !key.isEmpty else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _exclusionList.contains(key)
+    }
+
+    public func setAppExcluded(_ idOrName: String, excluded: Bool) {
+        let key = Engine.normalizeAppKey(idOrName)
+        guard !key.isEmpty else { return }
+        updateExclusions(remove: [key], add: excluded ? key : nil)
+    }
+
+    /// Атомарно правит `exclusions`: удаляет все ключи `remove`, добавляет `add`; сохраняет в `storageDir`.
+    private func updateExclusions(remove: [String], add: String?) {
+        let next = s.clone()
+        var list = Engine.parseExclusions(next.exclusions)
+        let removeSet = Set(remove.filter { !$0.isEmpty })
+        list.removeAll { removeSet.contains($0) }
+        if let a = add, !a.isEmpty, !list.contains(a) { list.append(a) }
+        next.exclusions = list.joined(separator: ", ")
+        SettingsStore.save(next, dir: storageDir)
+        apply(next)
+        notifyStateChanged()
+    }
+
+    private func lastExternalKeys() -> (proc: String, exec: String, bundle: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let proc = _lastExternalProc.isEmpty ? (_fgIsOwnApp ? "" : _fgProc) : _lastExternalProc
+        return (proc, _lastExternalExec, _lastExternalBundle)
+    }
+
+    /// Выключена ли автозамена для последнего внешнего приложения (по proc/exec/bundle, как `isExcludedHere`).
+    public func isLastExternalAppExcluded() -> Bool {
+        let k = lastExternalKeys()
+        stateLock.lock()
+        let list = _exclusionList
+        stateLock.unlock()
+        for item in list {
+            if !k.proc.isEmpty && k.proc == item { return true }
+            if !k.exec.isEmpty && k.exec == item { return true }
+            if !k.bundle.isEmpty && k.bundle == item { return true }
+        }
+        return false
+    }
+
+    /// Переключает исключение последнего внешнего приложения; возвращает новое состояние
+    /// (`true` — автозамена выключена). Включение снимает ВСЕ ключи приложения (proc/exec/bundle),
+    /// выключение добавляет `exec` (иначе `proc`) — без «отскока» на русской локали.
+    @discardableResult
+    public func toggleLastExternalAppExclusion() -> Bool {
+        let k = lastExternalKeys()
+        if isLastExternalAppExcluded() {
+            updateExclusions(remove: [k.proc, k.exec, k.bundle], add: nil)
+            return false
+        }
+        let key = !k.exec.isEmpty ? k.exec : k.proc
+        guard !key.isEmpty else { return false }
+        updateExclusions(remove: [], add: key)
+        return true
+    }
+
+    // ---- личный стоп-словарь (learned.txt)
+
+    public func getRejectedWords() -> [String] {
+        learnedLock.lock()
+        let copy = rejected
+        learnedLock.unlock()
+        return copy.sorted()
+    }
+
+    public func addRejectedWord(_ word: String) {
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !w.isEmpty else { return }
+        learnedLock.lock()
+        rejected.insert(w)
+        accepted.remove(w)
+        let rSnap = rejected
+        let aSnap = accepted
+        learnedLock.unlock()
+        writeLearnedFiles(rejected: rSnap, accepted: aSnap)
+        notifyStateChanged()
+    }
+
+    public func removeRejectedWord(_ word: String) {
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !w.isEmpty else { return }
+        learnedLock.lock()
+        let removed = rejected.remove(w) != nil
+        let rSnap = rejected
+        learnedLock.unlock()
+        if removed { writeLearnedFiles(rejected: rSnap, accepted: nil) }
+        notifyStateChanged()
+    }
+
+    /// Атомарная перезапись learned.txt (и accepted.txt) в `storageDir` через `ioQueue`.
+    private func writeLearnedFiles(rejected rSnap: Set<String>, accepted aSnap: Set<String>?) {
+        let dir = storageDir
+        let lp = learnedPath
+        let ap = acceptedPath
+        ioQueue.async {
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let r = rSnap.isEmpty ? "" : rSnap.sorted().joined(separator: "\n") + "\n"
+            _ = try? r.write(toFile: lp, atomically: true, encoding: .utf8)
+            if let a = aSnap {
+                let t = a.isEmpty ? "" : a.sorted().joined(separator: "\n") + "\n"
+                _ = try? t.write(toFile: ap, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    // ---- действия карточки последней замены
+
+    /// «↩ Вернуть» в поповере (UI уже закрыл поповер): возврат фокуса в приложение
+    /// отката и откат текста/раскладки без записи в learned.txt.
+    public func undoRecentFromUi() {
+        performOnTapThread { [weak self] in
+            guard let self = self else { return }
+            let ok = self.undoPending && !self.undoTailBroken && (Engine.ms() - self.undoAt) <= 30.0 && self.undoApp != 0
+            let pid = self.undoApp
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                guard ok else {
+                    self.fireInfo("Нельзя вернуть: текст или окно изменились")
+                    return
+                }
+                self.activateAndUndoOnMain(pid: pid, silentOnBlock: false)
+            }
+        }
+    }
+
+    /// «+ В словарь»: слово всегда уходит в rejected; если точка отката ещё жива —
+    /// дополнительно тихо откатывает текст и раскладку.
+    public func banRecentWordFromUi() {
+        guard let lc = lastConversion, let word = lc.wordToBan, !word.isEmpty else { return }
+        addRejectedWord(word)
+        stateLock.lock()
+        if _lastConversion != nil && _lastConversion!.at == lc.at {
+            _lastConversion!.addedToStopList = true
+        }
+        stateLock.unlock()
+        notifyStateChanged()
+        guard lc.canUndo && !lc.undone else { return }
+        performOnTapThread { [weak self] in
+            guard let self = self else { return }
+            let ok = self.undoPending && !self.undoTailBroken && (Engine.ms() - self.undoAt) <= 30.0 && self.undoApp != 0
+            guard ok else { return }
+            let pid = self.undoApp
+            DispatchQueue.main.async { [weak self] in
+                self?.activateAndUndoOnMain(pid: pid, silentOnBlock: true)
+            }
+        }
+    }
+
+    private func activateAndUndoOnMain(pid: pid_t, silentOnBlock: Bool) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        NSRunningApplication(processIdentifier: pid)?.activate(options: .activateIgnoringOtherApps)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
+            guard let self = self else { return }
+            self.syncForegroundFromWorkspace()
+            self.performOnTapThread { [weak self] in
+                self?.undoLastConversionOnTap(fromCmdZ: false, skipLearn: true, maxAge: 30.0,
+                                              fromUi: true, silentOnBlock: silentOnBlock)
+            }
+        }
+    }
+
+    // ---- раскладка и сброс
+
+    /// Явное переключение раскладки из поповера: 0 = РУС, 1 = ENG. `_lastExternal*` не трогает.
+    public func switchLayoutExplicit(_ lang: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard let target = LayoutService.findLayoutByLang(lang) else {
+                self.fireInfo(lang == 0 ? "Русская раскладка не найдена" : "Английская раскладка не найдена")
+                return
+            }
+            self.logLine("layout switch: explicit -> \(target.id.prefix(8)) (ui)")
+            _ = LayoutService.switchTo(target)
+            LayoutService.refreshOnMain()
+            self.notifyStateChanged()
+            // TISSelectInputSource асинхронен — повторная нотификация через ~80 мс
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                LayoutService.refreshOnMain()
+                self?.notifyStateChanged()
+            }
+            self.performOnTapThread { [weak self] in
+                guard let self = self else { return }
+                self.expectLayout(target)
+                self.lockAutoSwitch(lang: lang)
+                self.noFlipUntil = max(self.noFlipUntil, Engine.ms() + 0.45)
+            }
+        }
+    }
+
+    /// Сброс к заводским настройкам: `learned.txt`, `accepted.txt` и `exclusions` сохраняются.
+    public func resetSettingsToDefaults() {
+        let cur = s
+        let d = Settings()
+        d.exclusions = cur.exclusions
+        d.defaultsV = cur.defaultsV
+        if manageAutostart && cur.startWithSystem != d.startWithSystem {
+            Autostart.setEnabled(d.startWithSystem)
+        }
+        SettingsStore.save(d, dir: storageDir)
+        apply(d)
+        notifyStateChanged()
     }
 
     // ------------------------------------------------------------------ обучение
 
-    var learnedPath: String { SettingsStore.dir + "/learned.txt" }
-    var acceptedPath: String { SettingsStore.dir + "/accepted.txt" }
+    var learnedPath: String { storageDir + "/learned.txt" }
+    var acceptedPath: String { storageDir + "/accepted.txt" }
 
     private func loadLearned() {
         if let t = try? String(contentsOfFile: learnedPath, encoding: .utf8) {
@@ -3146,7 +3705,7 @@ public final class Engine {
         learnedLock.unlock()
         guard removed else { return }
         ioQueue.async {
-            try? FileManager.default.createDirectory(atPath: SettingsStore.dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(atPath: self.storageDir, withIntermediateDirectories: true)
             let content = snapshot.isEmpty ? "" : snapshot.sorted().joined(separator: "\n") + "\n"
             let _ = try? content.write(toFile: self.acceptedPath, atomically: true, encoding: .utf8)
         }
@@ -3159,7 +3718,7 @@ public final class Engine {
         learnedLock.unlock()
         guard removed else { return }
         ioQueue.async {
-            try? FileManager.default.createDirectory(atPath: SettingsStore.dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(atPath: self.storageDir, withIntermediateDirectories: true)
             let content = snapshot.isEmpty ? "" : snapshot.sorted().joined(separator: "\n") + "\n"
             let _ = try? content.write(toFile: self.learnedPath, atomically: true, encoding: .utf8)
         }
@@ -3167,7 +3726,7 @@ public final class Engine {
 
     private func appendFile(_ path: String, _ line: String) {
         ioQueue.async {
-            try? FileManager.default.createDirectory(atPath: SettingsStore.dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(atPath: self.storageDir, withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: path) {
                 FileManager.default.createFile(atPath: path, contents: nil)
             }
@@ -3220,8 +3779,8 @@ public final class Engine {
             self.logBuf.removeAll()
             self.logLock.unlock()
             guard !chunk.isEmpty else { return }
-            try? FileManager.default.createDirectory(atPath: SettingsStore.dir, withIntermediateDirectories: true)
-            let p = SettingsStore.dir + "/log.txt"
+            try? FileManager.default.createDirectory(atPath: self.storageDir, withIntermediateDirectories: true)
+            let p = self.storageDir + "/log.txt"
             if let attr = try? FileManager.default.attributesOfItem(atPath: p),
                let size = attr[.size] as? Int, size > 10 * 1024 * 1024 {
                 let _ = try? "".write(toFile: p, atomically: true, encoding: .utf8)

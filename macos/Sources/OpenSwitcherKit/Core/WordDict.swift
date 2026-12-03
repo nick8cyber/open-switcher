@@ -75,7 +75,8 @@ public enum WordDict {
         prompts tokens latency async await struct structs enum enums func impl trait crate cargo rustc \
         golang pnpm yarn deno tsx jsx vue nuxt svelte astro redis postgres sqlite mongodb clickhouse \
         kafka grpc oauth jwt cors csrf ssrf idor rbac oidc saml passkey totp nginx caddy traefik \
-        systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks
+        systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks \
+        saas paas iaas b2b b2c ltv cac mrr arr nps ctr cpc cpm cpa cpl roi kpi okr sla nda kyc kyb aml gmv arpu ebitda mvp crm erp cms cdn dns vpn tls tcp udp llm gpt mcp rag
         """
 
     static let ru: Set<String> = Make(ruSrc)
@@ -93,8 +94,9 @@ public enum WordDict {
 
     /// Deny-list мусорных токенов из субтитровых корпусов ('iban' = клавиши «шифт»;
     /// 'gemin' = обрубок 'gemini', ломавший недописанное «пуьшт»; 'сфе' мешало 'cat';
-    /// 'dthe'/'hert'/'ffff' — OCR-мусор субтитров, v1.3.1).
-    static let v3Removed: Set<String> = ["iban", "gemin", "сфе", "dthe", "hert", "ffff"]
+    /// 'dthe'/'hert'/'ffff' — OCR-мусор субтитров, v1.3.1; 'дем'/'лни' — RU-прочтения
+    /// 'LTV'/'KYB', из-за которых аббревиатуры переворачивались, v1.4.0 §24.1).
+    static let v3Removed: Set<String> = ["iban", "gemin", "сфе", "dthe", "hert", "ffff", "дем", "лни"]
 
     /// Закрытый белый список частых 2-буквенных русских слов для безопасного авто-переворота
     /// при MinWordLen >= 3 (исключает случайные срабатывания вроде TV -> ЕМ, CV -> СМ).

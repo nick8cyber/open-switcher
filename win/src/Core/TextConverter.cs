@@ -200,6 +200,35 @@ namespace OpenSwitcher.Core
                 SendInputs(list.ToArray());
         }
 
+        /// <summary>v1.4.0 (§24.2): после отката по Ctrl+Z (ReleaseModifiers отпустил Ctrl логически)
+        /// возвращает KEYDOWN физически удержанных LControl/RControl внутри SelfInjectDepth —
+        /// следующее нажатие Z при всё ещё зажатом Ctrl придёт в ОС как Ctrl+Z, а не голая 'z'/'я'.
+        /// Только для канала SendInput (InjectMode == 0).</summary>
+        public static void RestoreHeldControl(bool leftHeld, bool rightHeld)
+        {
+            if (InjectMode != 0 || (!leftHeld && !rightHeld)) return;
+            var list = new List<Native.INPUT>(2);
+            if (leftHeld)
+            {
+                var d = new Native.INPUT();
+                d.type = 1;
+                d.u.ki.wVk = 0xA2;
+                d.u.ki.wScan = (ushort)Native.MapVirtualKeyEx(0xA2, Native.MAPVK_VK_TO_VSC, IntPtr.Zero);
+                d.u.ki.dwFlags = 0;
+                list.Add(d);
+            }
+            if (rightHeld)
+            {
+                var d = new Native.INPUT();
+                d.type = 1;
+                d.u.ki.wVk = 0xA3;
+                d.u.ki.wScan = (ushort)Native.MapVirtualKeyEx(0xA3, Native.MAPVK_VK_TO_VSC, IntPtr.Zero);
+                d.u.ki.dwFlags = Native.KEYEVENTF_EXTENDEDKEY;
+                list.Add(d);
+            }
+            SendInputs(list.ToArray());
+        }
+
         /// <summary>Нажать клавишу (опционально с Shift) — для пересылки проглоченного разделителя.</summary>
         public static void SendKey(int vk, bool extended, bool withShift)
         {

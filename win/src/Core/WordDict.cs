@@ -99,7 +99,9 @@ namespace OpenSwitcher.Core
             "prompts tokens latency async await struct structs enum enums func impl trait crate cargo rustc " +
             "golang pnpm yarn deno tsx jsx vue nuxt svelte astro redis postgres sqlite mongodb clickhouse " +
             "kafka grpc oauth jwt cors csrf ssrf idor rbac oidc saml passkey totp nginx caddy traefik " +
-            "systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks";
+            "systemd launchd plist homebrew ripgrep fzf tmux neovim nvim zed vscode ghostty callback callbacks " +
+            // v1.4.0 (§24.1): бизнес/тех-акронимы — защищают LTV/KYB/TLS/CRM и их строчные формы
+            "saas paas iaas b2b b2c ltv cac mrr arr nps ctr cpc cpm cpa cpl roi kpi okr sla nda kyc kyb aml gmv arpu ebitda mvp crm erp cms cdn dns vpn tls tcp udp llm gpt mcp rag";
 
         private static readonly HashSet<string> Ru = Make(RuSrc);
         private static readonly HashSet<string> En = Make(EnSrc);
@@ -130,7 +132,7 @@ namespace OpenSwitcher.Core
         /// 'iban' — RU-прочтение с тех же клавиш = «шифт» (96f7c2b);
         /// 'gemin' — шум из субтитров, блокировавший опечатку в 'gemini';
         /// 'сфе' мешало 'cat'; 'dthe'/'hert'/'ffff' — OCR-мусор субтитров (v1.3.1).</summary>
-        private static readonly HashSet<string> V3Removed = new HashSet<string> { "iban", "gemin", "сфе", "dthe", "hert", "ffff" };
+        private static readonly HashSet<string> V3Removed = new HashSet<string> { "iban", "gemin", "сфе", "dthe", "hert", "ffff", "дем", "лни" };
 
         /// <summary>Закрытый белый список частых русских 2-буквенных слов, разрешённых к авто-конвертации
         /// из EN->RU при MinWordLen = 3 (только если их EN-прочтение не является английским словом/сокращением).</summary>

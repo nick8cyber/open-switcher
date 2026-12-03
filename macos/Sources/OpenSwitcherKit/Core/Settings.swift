@@ -97,7 +97,12 @@ public final class Settings {
 }
 
 public enum SettingsStore {
+    /// v1.4.0 (§24.4): переопределение каталога настроек/словарей для изолированных
+    /// SelfTest/UITest. Непустое значение подменяет реальный каталог пользователя.
+    public static var overrideDir: String?
+
     public static var dir: String {
+        if let o = overrideDir, !o.isEmpty { return o }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("OpenSwitcher").path
     }
@@ -215,8 +220,10 @@ public enum SettingsStore {
         }
     }
 
+    /// `dir`: явный каталог записи (поэкземплярный `Engine.storageDir`); nil — `SettingsStore.dir`.
     @discardableResult
-    public static func save(_ s: Settings) -> Bool {
+    public static func save(_ s: Settings, dir: String? = nil) -> Bool {
+        let targetDir = (dir?.isEmpty == false) ? dir! : SettingsStore.dir
         let lines = [
             "FixOnEnter=\(s.fixOnEnter ? 1 : 0)",
             "AutoConvertOnWordEnd=\(s.autoConvertOnWordEnd ? 1 : 0)",
@@ -254,9 +261,9 @@ public enum SettingsStore {
             "DefaultsV=\(s.defaultsV)",
         ]
         do {
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
             try lines.joined(separator: "\n").appending("\n")
-                .write(toFile: filePath, atomically: true, encoding: .utf8)
+                .write(toFile: targetDir + "/settings.ini", atomically: true, encoding: .utf8)
             return true
         } catch {
             return false
