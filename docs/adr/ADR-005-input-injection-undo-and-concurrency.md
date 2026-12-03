@@ -131,17 +131,21 @@
    `com.jetbrains.emptySelection`, хвост `\n`/`\r`) и лишь при отсутствии выделения откатывается к
    `Option+Shift+Left`; отказ по `liveSel` срабатывает только при непустом trimmed-расхождении.
 4. **Потокобезопасное UI API, изоляция тестов, фокус поповера и возврат фокуса (§24.4):**
-   - Добавлены `LastConversion` с отдельными `wordToBan` (без `retroPrefix`) и `canUndo` (`stateLock` на macOS),
-     публичное управление `learned.txt` (`getRejectedWords` / `addRejectedWord` / `removeRejectedWord` под
-     `learnedLock` с атомарной записью через `ioQueue` / `Defer`), управление исключениями (`isAppExcluded` /
-     `setAppExcluded` + снятие всех ключей `proc`/`exec`/`bundle` на macOS), `switchLayoutExplicit` /
-     `GetExternalLayoutLang` и безопасный `resetSettingsToDefaults` (без удаления словаря и исключений).
+   - Добавлены `LastConversion` (вне `class Engine` на Windows во избежание `CS0102`) с отдельными
+     `wordToBan` (без `retroPrefix`) и `canUndo = undoPending` (`false` для `Enter` и `!injOk`;
+     `stateLock` на macOS), публичное управление `learned.txt` (`getRejectedWords` / `addRejectedWord` /
+     `removeRejectedWord` под `learnedLock`), управление исключениями (`isAppExcluded` / `setAppExcluded` +
+     снятие всех ключей `proc`/`exec`/`bundle` на macOS), `switchLayoutExplicit` / `GetExternalLayoutLang`
+     (с повторной нотификацией после ~80 мс) и безопасный `resetSettingsToDefaults` (без удаления словаря и исключений).
    - Для кнопок поповера (`↩ Вернуть`, `+ В словарь`) клики по иконке трея / телу поповера
-     (`protectedUiRects` под `stateLock` на macOS, `TrayPopupHandle` / `Shell_TrayWnd` /
-     `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland` на Windows), фокус поповера
-     и **обратный возврат фокуса** в `undoApp` / `_undoHwnd` не разрушают точку отката и не перезаписывают
-     `_lastExternalProc` / `_lastExternalHwnd`. Обновление `undone = true` на macOS выполняется на
-     `injectorQueue` строго после прохождения AX-гейта.
-   - Для прогона `SelfTest` добавлена полная изоляция (`SettingsStore.overrideDir` / `OverrideDir` +
-     `installHooks: false, manageAutostart: false`), исключающая перезапись профиля пользователя и снятие
-     автозапуска при сборке.
+     (`protectedUiRects` под `stateLock` с обновлением до показа поповера и по `didMove`/`didResize`,
+     `TrayPopupHandle` / `Shell_TrayWnd` / `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland`
+     на Windows), фокус поповера, **обратный возврат фокуса** в `undoApp` / `_undoHwnd`, сохранение
+     `AXObserver` при переходе в свой UI с проверкой хэшей окна/элемента, логическое `&&` в
+     `requestSessionReset(preserveUndo:)` и дренаж `consumeSessionReset()` в `performOnTapThread`
+     не разрушают точку отката и не перезаписывают `_lastExternal*`. Обновление `_lastConversion` и
+     `undone = true` на macOS выполняется в `injectorQueue` строго после прохождения экран-гейта.
+   - Для прогона `SelfTest` и `UITest` добавлена полная изоляция: поэкземплярное поле `storageDir`/`_storageDir`
+     (без чтения глобального `SettingsStore.dir` в `ioQueue`/`Defer`), `SettingsStore.overrideDir` / `OverrideDir`,
+     `installHooks: false, manageAutostart: false`, `flushIoForTesting()` (macOS) и `FlushDeferred()` в
+     `Engine.Dispose()` (Windows), вызываемые до удаления временной папки.
