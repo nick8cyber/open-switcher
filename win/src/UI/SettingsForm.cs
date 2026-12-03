@@ -576,7 +576,7 @@ namespace OpenSwitcher.UI
                 "Печатать через сообщения окна вместо SendInput. Включайте, только если антивирус (например, COMODO HIPS) мешает замене. Может не работать в Chromium и играх",
                 _tInputMode, 56);
             _tDevLog = MkToggle();
-            _cardSys.AddRow("Диагностический журнал",
+            _cardSys.AddRow("Подробный отчёт для диагностики",
                 "Записывать решения автозамены в файл log.txt — пригодится для поиска ошибок", _tDevLog, 56);
             _btnOpenLog = MkButton("Открыть журнал", RoundedButton.KindGhost, 130);
             _btnOpenLog.Click += OnOpenLog;
@@ -618,8 +618,7 @@ namespace OpenSwitcher.UI
             _btnResetConfirm.Visible = confirm;
             _btnResetCancel.Visible = confirm;
             _lblResetAsk.Visible = confirm;
-            int h = confirm ? Sc(34) * 2 + Sc(10) : Sc(34);
-            if (_resetRow.Height != h) _resetRow.Height = h;
+            if (!confirm && _resetRow.Height != Sc(34)) _resetRow.Height = Sc(34);
             LayoutResetRow();
         }
 
@@ -635,9 +634,17 @@ namespace OpenSwitcher.UI
                 _btnReset.SetBounds(0, 0, Math.Min(_btnReset.Width, leftMax), bh);
                 return;
             }
-            _lblResetAsk.SetBounds(0, 0, leftMax, bh);
-            _btnResetConfirm.SetBounds(0, bh + Sc(10), _btnResetConfirm.Width, bh);
-            _btnResetCancel.SetBounds(_btnResetConfirm.Right + Sc(8), bh + Sc(10), _btnResetCancel.Width, bh);
+            // высота пояснения — по реальному переносу строк (при ширине окна 660 px текст
+            // занимает 3 строки и не должен подрезаться)
+            Size ask = TextRenderer.MeasureText(_lblResetAsk.Text, _lblResetAsk.Font,
+                new Size(leftMax, int.MaxValue), TextFormatFlags.WordBreak);
+            int askH = Math.Max(bh, ask.Height);
+            _lblResetAsk.SetBounds(0, 0, leftMax, askH);
+            int by = askH + Sc(8);
+            _btnResetConfirm.SetBounds(0, by, _btnResetConfirm.Width, bh);
+            _btnResetCancel.SetBounds(_btnResetConfirm.Right + Sc(8), by, _btnResetCancel.Width, bh);
+            int rowH = by + bh;
+            if (_resetRow.Height != rowH) _resetRow.Height = rowH;
         }
 
         private void OnResetConfirmed(object sender, EventArgs e)
@@ -859,6 +866,14 @@ namespace OpenSwitcher.UI
             _engine.UiFormHandle = Handle;
             _engine.SandboxHandle = SandboxHandle;
             ReloadModel();
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            // переход из другого внешнего окна в уже открытые Настройки: имя в «+ Добавить «…»» — актуальное
+            if (IsDisposed || Disposing || !_built || _engine == null) return;
+            UpdateAddCurrentButton(ParseExclusions(_engine.S.Exclusions));
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)

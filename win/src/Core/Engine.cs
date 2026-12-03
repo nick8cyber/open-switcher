@@ -3483,6 +3483,14 @@ namespace OpenSwitcher.Core
             }
         }
 
+        /// <summary>SelfTest (installHooks == false): детерминированно задать последнее внешнее
+        /// приложение для LastExternalAppName / ToggleLastExternalAppExclusion. Пустое — сброс.</summary>
+        public void SetLastExternalAppForTesting(string procName)
+        {
+            _lastExternalProc = (procName ?? "").Trim();
+            _lastExternalHwnd = IntPtr.Zero;
+        }
+
         private void FireConverted(string oldText, string newText)
         {
             string o = oldText, n = newText;
