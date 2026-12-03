@@ -1,37 +1,82 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
+using System.IO;
 using System.Windows.Forms;
 using OpenSwitcher.Core;
 
 namespace OpenSwitcher.UI
 {
-    /// <summary>Окно настроек: сайдбар + страницы, градиентный статус, тёмная/светлая тема.</summary>
+    /// <summary>
+    /// Окно настроек UI v2 (§24.5 п. 2): 680×520 (минимум 660×480, с DPI), сайдбар 180 px
+    /// на 4 вкладки, мгновенное автосохранение с индикатором «✓ Сохранено», без футера
+    /// «Сбросить / Сохранить» и без вопроса «Закрыть без сохранения?».
+    /// </summary>
     public class SettingsForm : Form
     {
+        private const int FormW = 680;
+        private const int FormH = 520;
+        private const int MinW = 660;
+        private const int MinH = 480;
+        private const int SidebarW = 180;
+        private const int HeaderH = 64;
+        private const int SavedMs = 1500;
+
+        private static readonly string[] PageTitles = new string[]
+        {
+            "Основное", "Клавиши", "Словарь и программы", "Система"
+        };
+
         private readonly Engine _engine;
-
-        private const int TitleH = 48;
-        private const int SidebarW = 208;
-        private const int FormW = 880;
-        private const int FormH = 660;
-        private const int FooterH = 52;
-
-        private int ClientHeight { get { return ClientSize.Height; } }
+        private readonly float _dpiScale;
+        private bool _built;
+        private bool _reloading;
 
         private SidebarPanel _sidebar;
-        private Panel _pagesHost;
-        private StatusHero _hero;
-        private Panel[] _pages;
-        private PageCard[] _cards;
+        private Label _lblTitle;
+        private Label _lblSaved;
+        private TitleButton _btnMin;
+        private TitleButton _btnClose;
+        private PagePanel[] _pages;
+        private Timer _savedTimer;
 
-        private ToggleSwitch _tEnter, _tAuto, _tDouble, _tPopup, _tClip, _tRun, _tLock, _tDevLog, _tInputMode;
-        private HotkeyBox _hkWord, _hkSel, _hkRu, _hkEn, _hkAuto, _hkUndo;
-        private ChoiceSeg _segSens, _segTheme;
-        private TextBox _tbExcl, _tbSandbox;
-        private float _dpiScale = 1f;
+        // «Основное»
+        private PageCard _cardMain;
+        private PageCard.Row _rowSens;
+        private ToggleSwitch _tAuto, _tEnter, _tLock, _tPopup;
+        private ChoiceSeg _segSens;
+        private TextBox _tbSandbox;
 
-        private int Sc(int px) { return (int)Math.Round(px * _dpiScale); }
+        // «Клавиши»
+        private HotkeyBox _hkWord, _hkSel, _hkUndo, _hkRu, _hkEn, _hkAuto;
+        private DisclosureRow _discShift;
+        private PageCard _cardShift;
+        private PageCard.Row _rowDouble;
+        private ToggleSwitch _tDouble;
+
+        // «Словарь и программы»
+        private ChipFlow _chipsWords;
+        private ChipFlow _chipsApps;
+        private TextBox _tbAddWord;
+        private RoundedButton _btnAddWord;
+        private Panel _appBtnRow;
+        private RoundedButton _btnAddCurrent;
+        private RoundedButton _btnPickApp;
+        private string _currentAppKey = "";
+
+        // «Система»
+        private PageCard _cardSys;
+        private PageCard.Row _rowOpenLog;
+        private ChoiceSeg _segTheme;
+        private ToggleSwitch _tRun, _tClip, _tInputMode, _tDevLog;
+        private RoundedButton _btnOpenLog;
+        private Panel _resetRow;
+        private Label _lblResetAsk;
+        private RoundedButton _btnReset, _btnResetConfirm, _btnResetCancel, _btnQuit;
+        private bool _confirmReset;
+
+        private static string _ownExe;
 
         public IntPtr SandboxHandle
         {
@@ -41,7 +86,8 @@ namespace OpenSwitcher.UI
         public SettingsForm(Engine engine)
         {
             _engine = engine;
-            Text = "OpenSwitcher";
+            _dpiScale = UiTheme.UiScale;
+            Text = "OpenSwitcher — настройки";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = true;
@@ -49,425 +95,754 @@ namespace OpenSwitcher.UI
             Font = UiTheme.Font(10f, false);
             KeyPreview = true;
             DoubleBuffered = true;
-            AutoScaleMode = AutoScaleMode.None; // масштабируем вручную в OnLoad
+            AutoScaleMode = AutoScaleMode.None; // всё строится сразу в масштабированных пикселях
 
-            int waH = Screen.PrimaryScreen.WorkingArea.Height - 40;
-            ClientSize = new Size(FormW, Math.Min(FormH, Math.Max(460, waH)));
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            int w = Math.Min(Sc(FormW), Math.Max(Sc(MinW), wa.Width - Sc(40)));
+            int h = Math.Min(Sc(FormH), Math.Max(Sc(MinH), wa.Height - Sc(40)));
+            ClientSize = new Size(w, h);
+            MinimumSize = new Size(Math.Min(Sc(MinW), w), Math.Min(Sc(MinH), h));
+
+            _savedTimer = new Timer();
+            _savedTimer.Interval = SavedMs;
+            _savedTimer.Tick += OnSavedTimerTick;
 
             BuildUi();
-            UiTheme.Changed += OnThemeChanged;
-            _engine.SettingsApplied += OnEngineSettingsApplied;
+            _built = true;
+            ReloadModel();
+
+            _engine.StateChanged += OnEngineStateChanged;
         }
 
-        private void OnEngineSettingsApplied()
+        private int Sc(int px) { return (int)Math.Round(px * _dpiScale); }
+
+        protected override CreateParams CreateParams
         {
-            // Break/трей-пауза изменили состояние — синхронизируем статус-карточку
-            if (_hero != null) _hero.SetPaused(_engine.S.Paused);
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x20000; // CS_DROPSHADOW — тень у безрамочного окна
+                return cp;
+            }
         }
 
         // ---------------------------------------------------------------- построение
 
         private void BuildUi()
         {
-            int contentTop = TitleH + 12;
-            int footerTop = ClientHeight - FooterH;
+            int cw = ClientSize.Width, ch = ClientSize.Height;
+            int sideW = Sc(SidebarW);
 
-            // --- сайдбар
-            _sidebar = new SidebarPanel(
-                new[] { "Основное", "Горячие клавиши", "Внешний вид", "Система", "Исключения" },
-                new[] { "fix", "keys", "look", "sys", "block" }, 0);
-            _sidebar.SetBounds(0, TitleH, SidebarW, footerTop - TitleH);
+            _sidebar = new SidebarPanel(PageTitles, new string[] { "fix", "keys", "dict", "sys" }, 0);
+            _sidebar.SetBounds(0, 0, sideW, ch);
+            _sidebar.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
             _sidebar.PageActivated += ActivatePage;
             Controls.Add(_sidebar);
 
-            // --- хост страниц
-            _pagesHost = new Panel();
-            _pagesHost.SetBounds(SidebarW + 16, contentTop,
-                FormW - SidebarW - 32, footerTop - contentTop - 4);
-            _pagesHost.BackColor = UiTheme.Bg;
-            Controls.Add(_pagesHost);
+            _btnClose = new TitleButton();
+            _btnClose.Kind = "close";
+            _btnClose.Location = new Point(cw - _btnClose.Width, 0);
+            _btnClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnClose.Click += delegate { Close(); };
+            Controls.Add(_btnClose);
 
-            int w = _pagesHost.Width;
+            _btnMin = new TitleButton();
+            _btnMin.Kind = "min";
+            _btnMin.Location = new Point(_btnClose.Left - _btnMin.Width, 0);
+            _btnMin.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnMin.Click += delegate { WindowState = FormWindowState.Minimized; };
+            Controls.Add(_btnMin);
 
-            // --- герой-статус
-            _hero = new StatusHero();
-            _hero.SetBounds(0, 0, w, 64);
-            _hero.SetPaused(_engine.S.Paused);
-            _hero.PauseToggled += delegate
+            _lblTitle = new Label();
+            _lblTitle.AutoSize = false;
+            _lblTitle.UseMnemonic = false;
+            _lblTitle.Font = UiTheme.Font(15f, true);
+            _lblTitle.ForeColor = UiTheme.Text;
+            _lblTitle.BackColor = Color.Transparent;
+            _lblTitle.TextAlign = ContentAlignment.MiddleLeft;
+            _lblTitle.SetBounds(sideW + Sc(24), Sc(16), Math.Max(Sc(100), _btnMin.Left - Sc(140) - sideW - Sc(24)), Sc(36));
+            _lblTitle.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _lblTitle.MouseDown += OnDragMouseDown;
+            Controls.Add(_lblTitle);
+
+            _lblSaved = new Label();
+            _lblSaved.AutoSize = false;
+            _lblSaved.UseMnemonic = false;
+            _lblSaved.Text = "✓ Сохранено";
+            _lblSaved.Tag = "ok";
+            _lblSaved.Font = UiTheme.Font(9f, true);
+            _lblSaved.ForeColor = UiTheme.Ok;
+            _lblSaved.BackColor = Color.Transparent;
+            _lblSaved.TextAlign = ContentAlignment.MiddleRight;
+            _lblSaved.SetBounds(_btnMin.Left - Sc(130), Sc(22), Sc(122), Sc(24));
+            _lblSaved.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _lblSaved.Visible = false;
+            _lblSaved.MouseDown += OnDragMouseDown;
+            Controls.Add(_lblSaved);
+
+            _pages = new PagePanel[4];
+            for (int i = 0; i < _pages.Length; i++)
             {
-                _engine.S.Paused = !_engine.S.Paused;
-                SettingsStore.Save(_engine.S);
-                _engine.Apply(_engine.S); // обновит трей
-            };
-            _pagesHost.Controls.Add(_hero);
+                var pg = new PagePanel();
+                // отступ Sc(4) справа и снизу оставляет зону для изменения размера окна
+                pg.SetBounds(sideW, Sc(HeaderH), cw - sideW - Sc(4), ch - Sc(HeaderH) - Sc(4));
+                pg.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+                pg.Visible = false;
+                Controls.Add(pg);
+                _pages[i] = pg;
+            }
 
-            int pageY = 78;
+            BuildMainPage(_pages[0]);
+            BuildKeysPage(_pages[1]);
+            BuildDictPage(_pages[2]);
+            BuildSystemPage(_pages[3]);
 
-            // ================= страница «Основное»
-            Panel pMain = MkPage(w);
-            PageHeader(pMain, "Основное", "Автоисправление неверной раскладки при вводе");
-            int y = 46;
-
-            PageCard c1 = MkCard(pMain, y);
-            _tAuto = new ToggleSwitch();
-            _tAuto.Checked = _engine.S.AutoConvertOnWordEnd;
-            c1.AddRow("Автоисправление по границе слова",
-                "Проверять слово при нажатии пробела или знака препинания", _tAuto, 56);
-            _tEnter = new ToggleSwitch();            _tEnter.Checked = _engine.S.FixOnEnter;
-            c1.AddRow("Исправлять слово перед Enter",
-                "Enter перехватывается, слово правится до отправки", _tEnter, 56);
-            _tLock = new ToggleSwitch();
-            _tLock.Checked = _engine.S.LockAutoAfterManualSwitch;
-            _tDevLog = new ToggleSwitch();
-            _tDevLog.Checked = _engine.S.DevLog;
-            c1.AddRow("Не трогать после ручного выбора языка",
-                "Автодетект молчит до смены окна или приложения", _tLock, 56);
-            c1.AddRow("Режим разработчика",
-                "Вести журнал решений в файл (для отладки)", _tDevLog, 56);
-            // «Минимальная длина слова» из UI убрана: слова от 2 букв конвертятся
-            // через словарные ворота (целевое словарное + набранное нет), порог
-            // длины в решении больше не участвует
-            _segSens = new ChoiceSeg();
-            _segSens.Items = new[] { "Низкая", "Средняя", "Высокая" };
-            _segSens.SelectedIndex = _engine.S.Sensitivity <= 0.85 ? 0 : (_engine.S.Sensitivity >= 1.25 ? 2 : 1);
-            c1.AddRow("Как часто вмешиваться", null, _segSens, 44);
-
-            y = c1.Bottom + 12;
-            PageCard c2 = MkCard(pMain, y);
-            _tbSandbox = DarkTextbox("", false, 24);
-            _tbSandbox.HandleCreated += delegate { if (_engine != null) _engine.SandboxHandle = _tbSandbox.Handle; };
-            c2.AddRow("Попробуйте", "Напечатайте ghbdtn и пробел — исправится сразу", null, 40);
-            InputPanel sand = new InputPanel(_tbSandbox, 36);
-            sand.SetBounds(18, 56, c2.Width - 36, 36);
-            c2.Controls.Add(sand);
-            c2.Height = 102;
-
-            // ================= страница «Горячие клавиши»
-            Panel pKeys = MkPage(w);
-            PageHeader(pKeys, "Горячие клавиши", "Кликните по полю и нажмите сочетание; Backspace — очистить");
-            y = 46;
-            PageCard c3 = MkCard(pKeys, y);
-            _hkRu = new HotkeyBox();
-            _hkRu.Vk = _engine.S.HotRuVk;
-            _hkRu.Mods = _engine.S.HotRuMods;
-            c3.AddRow("Русская раскладка", "Тап Caps Lock / левого Shift / F9 — или сочетание с Ctrl", _hkRu, 52);
-            _hkEn = new HotkeyBox();
-            _hkEn.Vk = _engine.S.HotEnVk;
-            _hkEn.Mods = _engine.S.HotEnMods;
-            c3.AddRow("Английская раскладка", "Тап правого Shift или другая своя клавиша", _hkEn, 52);
-            _hkWord = new HotkeyBox();
-            _hkWord.Vk = _engine.S.HotFixWordVk;
-            _hkWord.Mods = _engine.S.HotFixWordMods;
-            c3.AddRow("Исправить последнее слово", "Сработает даже после пробела или Enter", _hkWord, 52);
-            _hkSel = new HotkeyBox();
-            _hkSel.Vk = _engine.S.HotFixSelVk;
-            _hkSel.Mods = _engine.S.HotFixSelMods;
-            c3.AddRow("Исправить выделенный текст", "Конвертирует выделение и переключает раскладку", _hkSel, 52);
-            _tDouble = new ToggleSwitch();
-            _tDouble.Checked = _engine.S.DoubleShiftSwitch;
-            c3.AddRow("Двойной Shift — сменить раскладку", "Двойной тап любого Shift переключает на другую", _tDouble, 44);
-            _hkUndo = new HotkeyBox();
-            _hkUndo.Vk = _engine.S.HotUndoVk;
-            _hkUndo.Mods = _engine.S.HotUndoMods;
-            c3.AddRow("Отменить последнюю автозамену", "Вернуть слово и раскладку, которые были до автозамены", _hkUndo, 52);
-            _hkAuto = new HotkeyBox();
-            _hkAuto.Vk = _engine.S.HotAutoToggleVk;
-            _hkAuto.Mods = _engine.S.HotAutoToggleMods;
-            c3.AddRow("Пауза автоперевода", "Глобальный тумблер; по умолчанию не назначена", _hkAuto, 52);
-
-            // ================= страница «Внешний вид»
-            Panel pLook = MkPage(w);
-            PageHeader(pLook, "Внешний вид", "Тема и уведомления");
-            y = 52;
-            PageCard c4 = MkCard(pLook, y);
-            _segTheme = new ChoiceSeg();
-            _segTheme.Items = new[] { "Системная", "Светлая", "Тёмная" };
-            _segTheme.SelectedIndex = _engine.S.ThemeMode;
-            _segTheme.SelectedChanged += delegate
-            {
-                UiTheme.ApplyMode(_segTheme.SelectedIndex);
-                _engine.S.ThemeMode = _segTheme.SelectedIndex;
-            };
-            c4.AddRow("Тема оформления", null, _segTheme, 44);
-            _tPopup = new ToggleSwitch();
-            _tPopup.Checked = _engine.S.ShowPopup;
-            c4.AddRow("Показывать подсказку при исправлении",
-                "Плашка «ghbdtn → привет» возле каретки", _tPopup, 56);
-
-            // ================= страница «Система»
-            Panel pSys = MkPage(w);
-            PageHeader(pSys, "Система", "Буфер обмена, ввод, запуск и память");
-            y = 46;
-            PageCard c5 = MkCard(pSys, y);
-            _tInputMode = new ToggleSwitch();
-            _tInputMode.Checked = _engine.S.InputMode == 1;
-            c5.AddRow("Ввод сообщениями окна (обход HIPS)",
-                "Буквы и Backspace шлются напрямую в окно ввода (WM_CHAR), минуя SendInput. По умолчанию выключено: включите только если антивирус с защитой от эмуляции ввода (COMODO HIPS и т.п.) глушит SendInput — тогда замена «проходит», но текст не меняется. Может не работать в Chromium и современных играх",
-                _tInputMode, 56);
-            _tClip = new ToggleSwitch();
-            _tClip.Checked = _engine.S.RestoreClipboard;
-            c5.AddRow("Восстанавливать буфер обмена", "Вернуть прежнее содержимое после конвертации выделения", _tClip, 56);
-            _tRun = new ToggleSwitch();
-            _tRun.Checked = _engine.S.StartWithWindows;
-            c5.AddRow("Запускать при входе в Windows", null, _tRun, 44);
-            RoundedButton btnForget = new RoundedButton();
-            btnForget.Accent = false;
-            btnForget.Text = "Очистить";
-            btnForget.Size = new Size(100, 34);
-            c5.AddRow("Забыть изученные слова", "Очищает списки принятых и отменённых слов", btnForget, 48);
-            btnForget.Click += delegate { _engine.ForgetAllWords(); };
-
-            // ================= страница «Исключения»
-            Panel pEx = MkPage(w);
-            PageHeader(pEx, "Исключения", "Программы, где исправление выключено");
-            y = 52;
-            PageCard c6 = MkCard(pEx, y);
-            _tbExcl = DarkTextbox(_engine.S.Exclusions, true, 56);
-            c6.AddRow("Не исправлять в", "Имена процессов через запятую: cmd.exe, far.exe", null, 40);
-            InputPanel ex = new InputPanel(_tbExcl, 72);
-            ex.SetBounds(18, 56, c6.Width - 36, 72);
-            c6.Controls.Add(ex);
-            c6.Height = 138;
-
-            _pages = new[] { pMain, pKeys, pLook, pSys, pEx };
             ActivatePage(0);
-
-            // --- кнопки заголовка
-            TitleButton btnMin = new TitleButton();
-            btnMin.Kind = "min";
-            btnMin.Location = new Point(FormW - TitleButtonSize() * 2, 4);
-            btnMin.Click += delegate { WindowState = FormWindowState.Minimized; };
-            Controls.Add(btnMin);
-
-            TitleButton btnClose = new TitleButton();
-            btnClose.Kind = "close";
-            btnClose.Location = new Point(FormW - TitleButtonSize(), 4);
-            btnClose.Click += delegate { Close(); };
-            Controls.Add(btnClose);
-
-            // --- футер
-            RoundedButton btnReset = new RoundedButton();
-            btnReset.Accent = false;
-            btnReset.Text = "Сбросить";
-            btnReset.Size = new Size(104, 38);
-            btnReset.Location = new Point(FormW - 16 - 120 * 2 - 10,
-                footerTop + (FooterH - btnReset.Height) / 2);
-            btnReset.Click += delegate { LoadFrom(new Settings()); };
-
-            RoundedButton btnSave = new RoundedButton();
-            btnSave.Accent = true;
-            btnSave.Text = "Сохранить";
-            btnSave.Size = new Size(120, 38);
-            btnSave.Location = new Point(FormW - 16 - btnSave.Width, btnReset.Top);
-            btnSave.Click += delegate { Save(); };
-
-            Controls.Add(btnReset);
-            Controls.Add(btnSave);
+            ApplyTheme();
         }
 
-        private int TitleButtonSize()
+        private ToggleSwitch MkToggle()
         {
-            return 40;
+            var t = new ToggleSwitch();
+            t.CheckedChanged += OnAnyChanged;
+            return t;
         }
 
-        private Panel MkPage(int w)
+        private HotkeyBox MkHotkey()
         {
-            var p = new Panel();
-            p.SetBounds(0, 78, w, Math.Max(420, _pagesHost.Height - 78));
-            p.BackColor = UiTheme.Bg;
-            p.Visible = false;
-            _pagesHost.Controls.Add(p);
-            return p;
+            var hk = new HotkeyBox();
+            hk.HotkeyChanged += OnHotkeyChanged;
+            return hk;
         }
 
-        private void PageHeader(Panel page, string title, string sub)
+        private Label MkSection(string text)
         {
-            var t = new Label();
-            t.Text = title;
-            t.Font = UiTheme.Font(15.5f, true);
-            t.ForeColor = UiTheme.Text;
-            t.BackColor = Color.Transparent;
-            t.AutoSize = false;
-            t.SetBounds(0, 0, page.Width, 28);
-            page.Controls.Add(t);
-
-            var s = new Label();
-            s.Text = sub;
-            s.Font = UiTheme.Font(9f, false);
-            s.ForeColor = UiTheme.Dim;
-            s.BackColor = Color.Transparent;
-            s.Tag = "dim";
-            s.AutoSize = false;
-            s.SetBounds(0, 28, page.Width, 18);
-            page.Controls.Add(s);
+            var l = new Label();
+            l.AutoSize = false;
+            l.UseMnemonic = false;
+            l.Text = text;
+            l.Tag = "dim";
+            l.Font = UiTheme.Font(9f, true);
+            l.ForeColor = UiTheme.Dim;
+            l.BackColor = Color.Transparent;
+            l.TextAlign = ContentAlignment.BottomLeft;
+            l.Height = Sc(22);
+            return l;
         }
 
-        private PageCard MkCard(Panel page, int y)
-        {
-            var card = new PageCard();
-            card.SetBounds(0, y, page.Width, 10);
-            page.Controls.Add(card);
-            page.Controls.SetChildIndex(card, page.Controls.Count - 1);
-            return card;
-        }
-
-        private void ActivatePage(int index)
-        {
-            if (_pages == null) return;
-            for (int i = 0; i < _pages.Length; i++) _pages[i].Visible = i == index;
-            _pages[index].BringToFront();
-        }
-
-        private TextBox DarkTextbox(string text, bool multiline, int h)
+        private TextBox MkTextBox()
         {
             var tb = new TextBox();
             tb.BorderStyle = BorderStyle.None;
             tb.BackColor = UiTheme.Input;
             tb.ForeColor = UiTheme.Text;
             tb.Font = UiTheme.Font(10.5f, false);
-            tb.Multiline = multiline;
-            if (multiline) { tb.ScrollBars = ScrollBars.None; tb.Height = h; }
-            tb.Text = text;
             return tb;
         }
 
-        // ---------------------------------------------------------------- тема
-
-        public void ApplyTheme()
+        private RoundedButton MkButton(string text, int kind, int minLogicalW)
         {
-            BackColor = UiTheme.Bg;
-            if (_pagesHost != null) _pagesHost.BackColor = UiTheme.Bg;
-            if (_sidebar != null) _sidebar.BackColor = UiTheme.SidebarBg;
-            if (_hero != null) _hero.BackColor = UiTheme.Bg;
+            var b = new RoundedButton();
+            b.Kind = kind;
+            b.Text = text;
+            b.Height = Sc(32);
+            b.FitWidth(minLogicalW);
+            return b;
+        }
 
-            if (_pages != null)
+        // ---------------- «Основное»
+
+        private void BuildMainPage(PagePanel p)
+        {
+            _cardMain = new PageCard();
+            p.AddItem(_cardMain, 0, false);
+
+            _tAuto = MkToggle();
+            _cardMain.AddRow("Автоматически исправлять раскладку",
+                "Слово в неверной раскладке исправится после пробела или знака препинания", _tAuto, 56);
+            _tEnter = MkToggle();
+            _cardMain.AddRow("Исправлять перед отправкой по Enter",
+                "Последнее слово проверяется до того, как сообщение уйдёт", _tEnter, 56);
+            _tLock = MkToggle();
+            _cardMain.AddRow("Не трогать первое слово после смены языка",
+                "Если вы сами переключили язык, автозамена подождёт до перехода в другое окно", _tLock, 56);
+            _segSens = new ChoiceSeg();
+            _segSens.Items = new string[] { "Точно", "Баланс", "Максимум" };
+            _segSens.Width = Sc(222);
+            _segSens.SelectedChanged += OnSensChanged;
+            _rowSens = _cardMain.AddRow("Чувствительность", SensHint(1), _segSens, 60);
+            _tPopup = MkToggle();
+            _cardMain.AddRow("Показывать подсказку у курсора",
+                "Плашка «ghbdtn → привет» рядом с местом ввода", _tPopup, 56);
+
+            var cardTry = new PageCard();
+            p.AddItem(cardTry, 14, false);
+            cardTry.AddRow("Проверить работу", "Напечатайте ghbdtn и пробел — слово исправится сразу", null, 52);
+            _tbSandbox = MkTextBox();
+            _tbSandbox.HandleCreated += OnSandboxHandleCreated;
+            var sand = new InputPanel(_tbSandbox, Sc(36));
+            cardTry.AddFull(sand, 0, false);
+        }
+
+        private void OnSandboxHandleCreated(object sender, EventArgs e)
+        {
+            _engine.SandboxHandle = _tbSandbox.Handle;
+        }
+
+        private static int SensIndex(double v)
+        {
+            return v <= 0.85 ? 0 : (v >= 1.25 ? 2 : 1);
+        }
+
+        private static double SensValue(int idx, double current)
+        {
+            if (SensIndex(current) == idx) return current; // точное значение из INI не теряем
+            return idx == 0 ? 0.7 : (idx == 2 ? 1.5 : 1.0);
+        }
+
+        private static string SensHint(int idx)
+        {
+            if (idx == 0) return "Исправляет только явные ошибки — меньше ложных срабатываний";
+            if (idx == 2) return "Исправляет даже короткие и редкие слова — может ошибаться чаще";
+            return "Оптимально для большинства: уверенные исправления без лишних";
+        }
+
+        private void OnSensChanged(object sender, EventArgs e)
+        {
+            _cardMain.SetDesc(_rowSens, SensHint(_segSens.SelectedIndex));
+            AutoSave();
+        }
+
+        // ---------------- «Клавиши»
+
+        private void BuildKeysPage(PagePanel p)
+        {
+            p.AddItem(MkSection("Переворот и отмена"), 0, false);
+            var c1 = new PageCard();
+            p.AddItem(c1, 6, false);
+            _hkWord = MkHotkey();
+            c1.AddRow("Перевернуть последнее слово", "Исправит слово даже после пробела или Enter", _hkWord, 56);
+            _hkSel = MkHotkey();
+            c1.AddRow("Перевернуть выделенный текст", "Конвертирует выделение и переключает раскладку", _hkSel, 56);
+            _hkUndo = MkHotkey();
+            c1.AddRow("Отменить автозамену", "Вернёт слово и раскладку, которые были до замены", _hkUndo, 56);
+
+            p.AddItem(MkSection("Быстрое переключение языка"), 18, false);
+            var c2 = new PageCard();
+            p.AddItem(c2, 6, false);
+            _hkRu = MkHotkey();
+            c2.AddRow("Включить Русский", "Одиночное нажатие клавиши или сочетание с Ctrl", _hkRu, 56);
+            _hkEn = MkHotkey();
+            c2.AddRow("Включить English", null, _hkEn, 52);
+            _hkAuto = MkHotkey();
+            c2.AddRow("Поставить на паузу / возобновить", "По умолчанию не назначено", _hkAuto, 56);
+
+            _discShift = new DisclosureRow();
+            _discShift.Text = "Дополнительные жесты Shift";
+            p.AddItem(_discShift, 14, false);
+            _cardShift = new PageCard();
+            p.AddItem(_cardShift, 4, false);
+            _tDouble = MkToggle();
+            _rowDouble = _cardShift.AddRow("Двойное нажатие Shift меняет язык", DoubleShiftHint(), _tDouble, 56);
+            p.SetItemShown(_cardShift, false);
+            _discShift.ExpandedChanged += OnShiftDisclosure;
+        }
+
+        private void OnShiftDisclosure(object sender, EventArgs e)
+        {
+            _pages[1].SetItemShown(_cardShift, _discShift.Expanded);
+        }
+
+        private static bool IsSingleShift(int vk, int mods)
+        {
+            return mods == 0 && (vk == 0xA0 || vk == 0xA1);
+        }
+
+        private string DoubleShiftHint()
+        {
+            bool taken = _hkRu != null && _hkEn != null &&
+                         (IsSingleShift(_hkRu.Vk, _hkRu.Mods) || IsSingleShift(_hkEn.Vk, _hkEn.Mods));
+            if (taken)
+                return "Сейчас не сработает: одиночный Shift уже включает язык. Очистите Shift в полях «Включить Русский» и «Включить English» выше";
+            return "Два быстрых нажатия любого Shift переключают раскладку";
+        }
+
+        private void OnHotkeyChanged(object sender, EventArgs e)
+        {
+            _cardShift.SetDesc(_rowDouble, DoubleShiftHint());
+            AutoSave();
+        }
+
+        // ---------------- «Словарь и программы»
+
+        private void BuildDictPage(PagePanel p)
+        {
+            p.AddItem(MkSection("Слова-исключения (никогда не исправляются)"), 0, false);
+            var cw = new PageCard();
+            p.AddItem(cw, 6, false);
+            _chipsWords = new ChipFlow();
+            _chipsWords.EmptyText = "Пока пусто. Добавьте слово, которое не нужно исправлять, — например, ник или термин";
+            _chipsWords.ChipRemoved += OnWordChipRemoved;
+            cw.AddFull(_chipsWords, 0, false);
+
+            var addPanel = new Panel();
+            addPanel.BackColor = UiTheme.Card;
+            addPanel.Height = Sc(34);
+            _tbAddWord = MkTextBox();
+            _tbAddWord.KeyDown += OnAddWordKeyDown;
+            var addInput = new InputPanel(_tbAddWord, Sc(34));
+            _btnAddWord = MkButton("+ В словарь", RoundedButton.KindAccent, 110);
+            _btnAddWord.Height = Sc(34);
+            _btnAddWord.Click += delegate { AddWordFromBox(); };
+            addPanel.Controls.Add(addInput);
+            addPanel.Controls.Add(_btnAddWord);
+            addPanel.Resize += delegate
             {
-                foreach (Panel page in _pages)
+                int bw = _btnAddWord.Width;
+                addInput.SetBounds(0, 0, Math.Max(Sc(60), addPanel.Width - bw - Sc(8)), addPanel.Height);
+                _btnAddWord.Location = new Point(addPanel.Width - bw, 0);
+            };
+            cw.AddFull(addPanel, 0, true);
+
+            p.AddItem(MkSection("Программы, где автозамена выключена"), 18, false);
+            var ca = new PageCard();
+            p.AddItem(ca, 6, false);
+            _chipsApps = new ChipFlow();
+            _chipsApps.EmptyText = "Автозамена работает во всех программах";
+            _chipsApps.ChipRemoved += OnAppChipRemoved;
+            ca.AddFull(_chipsApps, 0, false);
+
+            _appBtnRow = new Panel();
+            _appBtnRow.BackColor = UiTheme.Card;
+            _appBtnRow.Height = Sc(32);
+            _btnAddCurrent = MkButton("+ Добавить", RoundedButton.KindGhost, 120);
+            _btnAddCurrent.Click += OnAddCurrentApp;
+            _btnPickApp = MkButton("Выбрать программу…", RoundedButton.KindGhost, 150);
+            _btnPickApp.Click += OnPickApp;
+            _appBtnRow.Controls.Add(_btnAddCurrent);
+            _appBtnRow.Controls.Add(_btnPickApp);
+            _appBtnRow.Resize += delegate { LayoutAppButtons(); };
+            ca.AddFull(_appBtnRow, 0, true);
+        }
+
+        private void OnAddWordKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                AddWordFromBox();
+            }
+        }
+
+        private void AddWordFromBox()
+        {
+            string w = (_tbAddWord.Text ?? "").Trim();
+            if (w.Length == 0) return;
+            _engine.AddRejectedWord(w);
+            _tbAddWord.Text = "";
+            _chipsWords.SetItems(_engine.GetRejectedWords());
+            FlashSaved();
+        }
+
+        private void OnWordChipRemoved(string word)
+        {
+            _engine.RemoveRejectedWord(word);
+            _chipsWords.SetItems(_engine.GetRejectedWords());
+            FlashSaved();
+        }
+
+        private void OnAppChipRemoved(string app)
+        {
+            // исключения меняются ТОЛЬКО через движок: живой engine.S.Exclusions
+            _engine.SetAppExcluded(app, false);
+            ReloadModel();
+            FlashSaved();
+        }
+
+        private void OnAddCurrentApp(object sender, EventArgs e)
+        {
+            string key = CurrentExternalApp();
+            if (key.Length == 0) return;
+            _engine.SetAppExcluded(key, true);
+            ReloadModel();
+            FlashSaved();
+        }
+
+        private void OnPickApp(object sender, EventArgs e)
+        {
+            string key = null;
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Выберите программу";
+                dlg.Filter = "Программы (*.exe)|*.exe";
+                dlg.CheckFileExists = true;
+                dlg.Multiselect = false;
+                try { dlg.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles); }
+                catch (Exception) { }
+                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.FileName))
+                    key = Path.GetFileName(dlg.FileName).ToLowerInvariant();
+            }
+            if (string.IsNullOrEmpty(key)) return;
+            _engine.SetAppExcluded(key, true);
+            ReloadModel();
+            FlashSaved();
+        }
+
+        private static string OwnExe
+        {
+            get
+            {
+                if (_ownExe == null)
                 {
-                    page.BackColor = UiTheme.Bg;
-                    foreach (Control c in page.Controls)
+                    string n = "";
+                    try
                     {
-                        if (c is PageCard)
-                        {
-                            c.BackColor = UiTheme.Card;
-                            foreach (Control ch in c.Controls) ThemeChild(ch);
-                        }                        else if (c is Label)
-                        {
-                            c.ForeColor = (c.Tag as string) == "dim" ? UiTheme.Dim : UiTheme.Text;
-                        }
+                        using (Process pr = Process.GetCurrentProcess())
+                            n = (pr.ProcessName ?? "").ToLowerInvariant();
                     }
+                    catch (Exception) { n = ""; }
+                    _ownExe = n;
                 }
+                return _ownExe;
             }
-            foreach (Control c in Controls)
-            {
-                if (c is Panel || c is SidebarPanel) continue;
-                c.BackColor = UiTheme.Bg; // кнопки, крестик, свернуть
-            }
-            Invalidate(true);
         }
 
-        private static void ThemeChild(Control ch)
+        /// <summary>Имя процесса последнего внешнего окна (своё окно не предлагаем).</summary>
+        private string CurrentExternalApp()
         {
-            if (ch is InputPanel)
+            string n = (_engine.LastExternalAppName ?? "").Trim();
+            if (n.Length == 0) return "";
+            string low = n.ToLowerInvariant();
+            string own = OwnExe;
+            if (own.Length > 0 && (low == own || low == own + ".exe")) return "";
+            return n;
+        }
+
+        private static List<string> ParseExclusions(string raw)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return list;
+            foreach (string part in raw.ToLowerInvariant().Split(new char[] { ',', ';' }))
             {
-                ch.BackColor = UiTheme.Input;
-                foreach (Control t in ch.Controls)
+                string t = part.Trim();
+                if (t.Length > 0 && !list.Contains(t)) list.Add(t);
+            }
+            return list;
+        }
+
+        private void LayoutAppButtons()
+        {
+            if (_appBtnRow == null) return;
+            int x = 0;
+            if (_btnAddCurrent.Visible)
+            {
+                int maxW = Math.Max(Sc(80), _appBtnRow.Width - _btnPickApp.Width - Sc(8));
+                _btnAddCurrent.FitWidth(120);
+                if (_btnAddCurrent.Width > maxW) _btnAddCurrent.Width = maxW;
+                _btnAddCurrent.SetBounds(0, 0, _btnAddCurrent.Width, _appBtnRow.Height);
+                x = _btnAddCurrent.Right + Sc(8);
+            }
+            _btnPickApp.SetBounds(x, 0, _btnPickApp.Width, _appBtnRow.Height);
+        }
+
+        private void UpdateAddCurrentButton(List<string> excluded)
+        {
+            _currentAppKey = CurrentExternalApp();
+            bool show = _currentAppKey.Length > 0 && !excluded.Contains(_currentAppKey.ToLowerInvariant());
+            if (show) _btnAddCurrent.Text = "+ Добавить «" + _currentAppKey + "»";
+            _btnAddCurrent.Visible = show;
+            LayoutAppButtons();
+        }
+
+        // ---------------- «Система»
+
+        private void BuildSystemPage(PagePanel p)
+        {
+            _cardSys = new PageCard();
+            p.AddItem(_cardSys, 0, false);
+            _segTheme = new ChoiceSeg();
+            _segTheme.Items = new string[] { "Авто", "Светлое", "Тёмное" };
+            _segTheme.Width = Sc(222);
+            _segTheme.SelectedChanged += OnThemeSegChanged;
+            _cardSys.AddRow("Оформление", null, _segTheme, 52);
+            _tRun = MkToggle();
+            _cardSys.AddRow("Запускать при входе в систему", "OpenSwitcher будет стартовать вместе с Windows", _tRun, 56);
+            _tClip = MkToggle();
+            _cardSys.AddRow("Сохранять буфер обмена",
+                "После переворота выделенного текста вернуть прежнее содержимое буфера", _tClip, 56);
+            _tInputMode = MkToggle();
+            _cardSys.AddRow("Совместимость с антивирусами",
+                "Печатать через сообщения окна вместо SendInput. Включайте, только если антивирус (например, COMODO HIPS) мешает замене. Может не работать в Chromium и играх",
+                _tInputMode, 56);
+            _tDevLog = MkToggle();
+            _cardSys.AddRow("Диагностический журнал",
+                "Записывать решения автозамены в файл log.txt — пригодится для поиска ошибок", _tDevLog, 56);
+            _btnOpenLog = MkButton("Открыть журнал", RoundedButton.KindGhost, 130);
+            _btnOpenLog.Click += OnOpenLog;
+            _rowOpenLog = _cardSys.AddRow("Журнал", "Файл log.txt в папке настроек", _btnOpenLog, 52);
+
+            _resetRow = new Panel();
+            _resetRow.BackColor = UiTheme.Bg;
+            _resetRow.Height = Sc(34);
+            _btnReset = MkButton("Вернуть заводские настройки…", RoundedButton.KindGhost, 200);
+            _btnReset.Click += delegate { SetConfirmReset(true); };
+            _btnResetConfirm = MkButton("Подтвердить сброс", RoundedButton.KindDanger, 150);
+            _btnResetConfirm.Click += OnResetConfirmed;
+            _btnResetCancel = MkButton("Отмена", RoundedButton.KindGhost, 90);
+            _btnResetCancel.Click += delegate { SetConfirmReset(false); };
+            _btnQuit = MkButton("Выключить OpenSwitcher", RoundedButton.KindDanger, 170);
+            _btnQuit.Click += OnQuit;
+            _lblResetAsk = new Label();
+            _lblResetAsk.AutoSize = false;
+            _lblResetAsk.UseMnemonic = false;
+            _lblResetAsk.Text = "Переключатели, клавиши и оформление вернутся к заводским. Словарь и исключения программ сохранятся.";
+            _lblResetAsk.Tag = "dim";
+            _lblResetAsk.Font = UiTheme.Font(8.75f, false);
+            _lblResetAsk.ForeColor = UiTheme.Dim;
+            _lblResetAsk.BackColor = Color.Transparent;
+            _resetRow.Controls.Add(_btnReset);
+            _resetRow.Controls.Add(_btnResetConfirm);
+            _resetRow.Controls.Add(_btnResetCancel);
+            _resetRow.Controls.Add(_btnQuit);
+            _resetRow.Controls.Add(_lblResetAsk);
+            _resetRow.Resize += delegate { LayoutResetRow(); };
+            p.AddItem(_resetRow, 16, false);
+            SetConfirmReset(false);
+        }
+
+        private void SetConfirmReset(bool confirm)
+        {
+            _confirmReset = confirm;
+            _btnReset.Visible = !confirm;
+            _btnResetConfirm.Visible = confirm;
+            _btnResetCancel.Visible = confirm;
+            _lblResetAsk.Visible = confirm;
+            int h = confirm ? Sc(34) * 2 + Sc(10) : Sc(34);
+            if (_resetRow.Height != h) _resetRow.Height = h;
+            LayoutResetRow();
+        }
+
+        private void LayoutResetRow()
+        {
+            if (_resetRow == null) return;
+            int w = _resetRow.Width;
+            int bh = Sc(34);
+            _btnQuit.SetBounds(w - _btnQuit.Width, 0, _btnQuit.Width, bh);
+            int leftMax = Math.Max(Sc(80), _btnQuit.Left - Sc(12));
+            if (!_confirmReset)
+            {
+                _btnReset.SetBounds(0, 0, Math.Min(_btnReset.Width, leftMax), bh);
+                return;
+            }
+            _lblResetAsk.SetBounds(0, 0, leftMax, bh);
+            _btnResetConfirm.SetBounds(0, bh + Sc(10), _btnResetConfirm.Width, bh);
+            _btnResetCancel.SetBounds(_btnResetConfirm.Right + Sc(8), bh + Sc(10), _btnResetCancel.Width, bh);
+        }
+
+        private void OnResetConfirmed(object sender, EventArgs e)
+        {
+            // learned.txt, accepted.txt и исключения программ движок сохраняет
+            _engine.ResetSettingsToDefaults();
+            SetConfirmReset(false);
+            ReloadModel();
+            FlashSaved();
+        }
+
+        private void OnQuit(object sender, EventArgs e)
+        {
+            if (OpenSwitcher.Program.Tray != null) OpenSwitcher.Program.Tray.Shutdown();
+            else Application.Exit();
+        }
+
+        private void OnOpenLog(object sender, EventArgs e)
+        {
+            try
+            {
+                string dir = SettingsStore.Dir;
+                string path = Path.Combine(dir, "log.txt");
+                Process pr;
+                if (File.Exists(path))
                 {
-                    t.BackColor = UiTheme.Input;
-                    t.ForeColor = UiTheme.Text;
+                    pr = Process.Start(path);
                 }
+                else
+                {
+                    Directory.CreateDirectory(dir);
+                    pr = Process.Start("explorer.exe", "\"" + dir + "\"");
+                }
+                if (pr != null) pr.Dispose();
             }
-            else if (ch is TextBox)
-            {
-                ch.BackColor = UiTheme.Input;
-                ch.ForeColor = UiTheme.Text;
-            }
-            else if (ch is Label)
-            {
-                ch.BackColor = Color.Transparent;
-                ch.ForeColor = (ch.Tag as string) == "dim" ? UiTheme.Dim : UiTheme.Text;
-            }
-            else
-            {
-                ch.BackColor = UiTheme.Card;
-                ch.ForeColor = UiTheme.Text;
-            }
+            catch (Exception) { }
         }
 
-        private void OnThemeChanged()
+        private void OnThemeSegChanged(object sender, EventArgs e)
         {
-            if (IsHandleCreated && !IsDisposed) ApplyTheme();
+            if (_reloading) return;
+            int idx = Math.Max(0, _segTheme.SelectedIndex);
+            UiTheme.ApplyMode(idx); // Program.OnThemeChanged перекрасит окна
+            AutoSave();
         }
 
-        // ---------------------------------------------------------------- данные
+        // ---------------------------------------------------------------- модель и автосохранение
 
-        private void LoadFrom(Settings s)
+        private void OnAnyChanged(object sender, EventArgs e)
         {
-            _tAuto.Checked = s.AutoConvertOnWordEnd;
-            _tEnter.Checked = s.FixOnEnter;
-            _tLock.Checked = s.LockAutoAfterManualSwitch;
-            _tDevLog.Checked = s.DevLog;
-            _segSens.SelectedIndex = s.Sensitivity <= 0.85 ? 0 : (s.Sensitivity >= 1.25 ? 2 : 1);
-            _hkWord.Vk = s.HotFixWordVk; _hkWord.Mods = s.HotFixWordMods;
-            _hkSel.Vk = s.HotFixSelVk; _hkSel.Mods = s.HotFixSelMods;
-            _hkRu.Vk = s.HotRuVk; _hkRu.Mods = s.HotRuMods;
-            _hkEn.Vk = s.HotEnVk; _hkEn.Mods = s.HotEnMods;
-            _hkAuto.Vk = s.HotAutoToggleVk; _hkAuto.Mods = s.HotAutoToggleMods;
-            _hkUndo.Vk = s.HotUndoVk; _hkUndo.Mods = s.HotUndoMods;
-            _tDouble.Checked = s.DoubleShiftSwitch;
-            _segTheme.SelectedIndex = s.ThemeMode;
-            _tPopup.Checked = s.ShowPopup;
-            _tInputMode.Checked = s.InputMode == 1;
-            _tClip.Checked = s.RestoreClipboard;
-            _tRun.Checked = s.StartWithWindows;
-            _tbExcl.Text = s.Exclusions;
-            _hkWord.Invalidate(); _hkSel.Invalidate();
+            if (sender == _tDevLog) _cardSys.SetRowVisible(_rowOpenLog, _tDevLog.Checked);
+            AutoSave();
         }
 
-        private void Save()
+        private void OnEngineStateChanged()
         {
-            var cur = _engine.S;
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated) BeginInvoke(new MethodInvoker(OnEngineStateChanged));
+                return;
+            }
+            ReloadModel();
+        }
+
+        private static void SetHk(HotkeyBox hk, int vk, int mods)
+        {
+            // активный захват сочетания не сбрасываем
+            if (hk.Capturing) return;
+            hk.SetHotkey(vk, mods);
+        }
+
+        /// <summary>Перечитать модель из живого engine.S. Флаг _reloading подавляет автосохранение
+        /// и индикатор «✓ Сохранено»; поля «+ В словарь» / «Проверить работу» и активный захват
+        /// хоткея не трогаются.</summary>
+        public void ReloadModel()
+        {
+            if (!_built || IsDisposed) return;
+            _reloading = true;
+            try
+            {
+                Settings s = _engine.S;
+                _tAuto.Checked = s.AutoConvertOnWordEnd;
+                _tEnter.Checked = s.FixOnEnter;
+                _tLock.Checked = s.LockAutoAfterManualSwitch;
+                int si = SensIndex(s.Sensitivity);
+                _segSens.SelectedIndex = si;
+                _cardMain.SetDesc(_rowSens, SensHint(si));
+                _tPopup.Checked = s.ShowPopup;
+
+                SetHk(_hkWord, s.HotFixWordVk, s.HotFixWordMods);
+                SetHk(_hkSel, s.HotFixSelVk, s.HotFixSelMods);
+                SetHk(_hkUndo, s.HotUndoVk, s.HotUndoMods);
+                SetHk(_hkRu, s.HotRuVk, s.HotRuMods);
+                SetHk(_hkEn, s.HotEnVk, s.HotEnMods);
+                SetHk(_hkAuto, s.HotAutoToggleVk, s.HotAutoToggleMods);
+                _tDouble.Checked = s.DoubleShiftSwitch;
+                _cardShift.SetDesc(_rowDouble, DoubleShiftHint());
+
+                _chipsWords.SetItems(_engine.GetRejectedWords());
+                List<string> excl = ParseExclusions(s.Exclusions);
+                _chipsApps.SetItems(excl);
+                UpdateAddCurrentButton(excl);
+
+                int tm = s.ThemeMode < 0 || s.ThemeMode > 2 ? 0 : s.ThemeMode;
+                _segTheme.SelectedIndex = tm;
+                _tRun.Checked = s.StartWithWindows;
+                _tClip.Checked = s.RestoreClipboard;
+                _tInputMode.Checked = s.InputMode == 1;
+                _tDevLog.Checked = s.DevLog;
+                _cardSys.SetRowVisible(_rowOpenLog, s.DevLog);
+
+                if (UiTheme.Mode != tm) UiTheme.ApplyMode(tm);
+            }
+            finally { _reloading = false; }
+        }
+
+        /// <summary>Мгновенное автосохранение: значения окна + скрытые INI-ключи; Exclusions и
+        /// Paused ВСЕГДА из живого engine.S (не из кэша окна).</summary>
+        private void AutoSave()
+        {
+            if (_reloading || !_built || IsDisposed) return;
+            Settings cur = _engine.S;
             var s = new Settings();
+
+            // скрытые INI-ключи — без изменений
             s.MinWordLen = cur.MinWordLen;
             s.SpaceDedupMs = cur.SpaceDedupMs;
             s.TapMinMs = cur.TapMinMs;
             s.PasteConvertApps = cur.PasteConvertApps;
             s.DefaultsV = cur.DefaultsV;
+
+            // живое состояние движка (окно трея могло изменить их при открытых настройках)
+            s.Exclusions = cur.Exclusions;
+            s.Paused = cur.Paused;
+
+            // «Основное»
             s.AutoConvertOnWordEnd = _tAuto.Checked;
             s.FixOnEnter = _tEnter.Checked;
             s.LockAutoAfterManualSwitch = _tLock.Checked;
-            s.DevLog = _tDevLog.Checked;
-            s.Sensitivity = _segSens.SelectedIndex == 0 ? 0.7 : (_segSens.SelectedIndex == 2 ? 1.5 : 1.0);
+            s.Sensitivity = SensValue(_segSens.SelectedIndex, cur.Sensitivity);
+            s.ShowPopup = _tPopup.Checked;
+
+            // «Клавиши»
             s.HotFixWordVk = _hkWord.Vk;
             s.HotFixWordMods = _hkWord.Mods;
             s.HotFixSelVk = _hkSel.Vk;
             s.HotFixSelMods = _hkSel.Mods;
+            s.HotUndoVk = _hkUndo.Vk;
+            s.HotUndoMods = _hkUndo.Mods;
             s.HotRuVk = _hkRu.Vk;
             s.HotRuMods = _hkRu.Mods;
             s.HotEnVk = _hkEn.Vk;
             s.HotEnMods = _hkEn.Mods;
             s.HotAutoToggleVk = _hkAuto.Vk;
             s.HotAutoToggleMods = _hkAuto.Mods;
-            s.HotUndoVk = _hkUndo.Vk;
-            s.HotUndoMods = _hkUndo.Mods;
             s.DoubleShiftSwitch = _tDouble.Checked;
-            s.ThemeMode = _segTheme.SelectedIndex;
-            s.ShowPopup = _tPopup.Checked;
-            s.InputMode = _tInputMode.Checked ? 1 : 0;
-            s.RestoreClipboard = _tClip.Checked;
+
+            // «Система»
+            s.ThemeMode = Math.Max(0, _segTheme.SelectedIndex);
             s.StartWithWindows = _tRun.Checked;
-            string[] rawParts = _tbExcl.Text.Split(new char[] { ',', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            var cleanParts = new System.Collections.Generic.List<string>();
-            foreach (string rp in rawParts)
-            {
-                string tr = rp.Trim();
-                if (tr.Length > 0) cleanParts.Add(tr);
-            }
-            s.Exclusions = string.Join(", ", cleanParts.ToArray());
-            s.Paused = cur.Paused;
+            s.RestoreClipboard = _tClip.Checked;
+            s.InputMode = _tInputMode.Checked ? 1 : 0;
+            s.DevLog = _tDevLog.Checked;
+
+            bool autostartChanged = s.StartWithWindows != cur.StartWithWindows;
             SettingsStore.Save(s);
-            Program.SetAutostart(s.StartWithWindows);
+            if (autostartChanged) OpenSwitcher.Program.SetAutostart(s.StartWithWindows);
             _engine.Apply(s);
+            FlashSaved();
+        }
+
+        private void FlashSaved()
+        {
+            if (_reloading || _lblSaved == null || _savedTimer == null) return;
+            _lblSaved.Visible = true;
+            _lblSaved.BringToFront();
+            _savedTimer.Stop();
+            _savedTimer.Start();
+        }
+
+        private void OnSavedTimerTick(object sender, EventArgs e)
+        {
+            if (_savedTimer != null) _savedTimer.Stop();
+            if (_lblSaved != null) _lblSaved.Visible = false;
+        }
+
+        // ---------------------------------------------------------------- страницы и тема
+
+        private void ActivatePage(int index)
+        {
+            if (_pages == null || index < 0 || index >= _pages.Length) return;
+            for (int i = 0; i < _pages.Length; i++) _pages[i].Visible = i == index;
+            _pages[index].BringToFront();
+            _pages[index].Relayout();
+            _lblTitle.Text = PageTitles[index];
+            _sidebar.Active = index;
+        }
+
+        public void ApplyTheme()
+        {
+            if (IsDisposed) return;
+            BackColor = UiTheme.Bg;
+            ThemeWalker.Apply(this, UiTheme.Bg);
+            Invalidate(true);
         }
 
         // ---------------------------------------------------------------- окно
@@ -475,95 +850,118 @@ namespace OpenSwitcher.UI
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            // ручное DPI-масштабирование: раскладка собрана в логических 96dpi-пикселях
-            float k = UiTheme.GetDpiScale(this);
-            _dpiScale = k > 1.01f ? k : 1f;
-            if (k > 1.01f)
-            {
-                Scale(new SizeF(k, k));
-                CenterToScreen();
-            }
             try
             {
-                int pref = 2; // DWMWCP_ROUND
+                int pref = Native.DWMWCP_ROUND;
                 Native.DwmSetWindowAttribute(Handle, Native.DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, 4);
             }
             catch (Exception) { }
             _engine.UiFormHandle = Handle;
-            _engine.SandboxHandle = _tbSandbox != null && _tbSandbox.IsHandleCreated ? _tbSandbox.Handle : IntPtr.Zero;
+            _engine.SandboxHandle = SandboxHandle;
+            ReloadModel();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            UiTheme.Changed -= OnThemeChanged;
-            _engine.SettingsApplied -= OnEngineSettingsApplied;
-            _engine.UiFormHandle = IntPtr.Zero;
+            _engine.StateChanged -= OnEngineStateChanged;
+            if (_engine.UiFormHandle == Handle) _engine.UiFormHandle = IntPtr.Zero;
             _engine.SandboxHandle = IntPtr.Zero;
             base.OnFormClosed(e);
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _engine.StateChanged -= OnEngineStateChanged;
+                if (_savedTimer != null)
+                {
+                    _savedTimer.Stop();
+                    _savedTimer.Tick -= OnSavedTimerTick;
+                    _savedTimer.Dispose();
+                    _savedTimer = null;
+                }
+                if (_tbSandbox != null) _tbSandbox.HandleCreated -= OnSandboxHandleCreated;
+            }
+            base.Dispose(disposing);
+        }
+
+        private bool AnyHotkeyCapturing()
+        {
+            HotkeyBox[] all = new HotkeyBox[] { _hkWord, _hkSel, _hkUndo, _hkRu, _hkEn, _hkAuto };
+            foreach (HotkeyBox hk in all)
+                if (hk != null && hk.Capturing) return true;
+            return false;
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            // Esc во время захвата хоткея отменяет захват, а не закрывает окно
-            var hk = ActiveControl as HotkeyBox;
-            if (e.KeyCode == Keys.Escape && hk != null && hk.Capturing)
+            if (e.KeyCode == Keys.Escape)
             {
-                base.OnKeyDown(e);
+                // Esc во время захвата хоткея отменяет захват, иначе окно закрывается сразу
+                if (AnyHotkeyCapturing())
+                {
+                    base.OnKeyDown(e);
+                    return;
+                }
+                e.Handled = true;
+                Close();
                 return;
             }
-            if (e.KeyCode == Keys.Escape) Close();
             base.OnKeyDown(e);
+        }
+
+        private void OnDragMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            Native.ReleaseCapture();
+            Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, (IntPtr)Native.HTCAPTION, IntPtr.Zero);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left && e.Y < Sc(TitleH))
+            if (e.Button == MouseButtons.Left && e.Y < Sc(HeaderH))
             {
                 Native.ReleaseCapture();
                 Native.SendMessage(Handle, Native.WM_NCLBUTTONDOWN, (IntPtr)Native.HTCAPTION, IntPtr.Zero);
+                return;
             }
             base.OnMouseDown(e);
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            const int WM_NCHITTEST = 0x84;
+            base.WndProc(ref m);
+            if (m.Msg != WM_NCHITTEST || WindowState != FormWindowState.Normal) return;
+            if ((int)m.Result != 1) return; // только HTCLIENT
+            int lp = unchecked((int)(long)m.LParam);
+            var pt = PointToClient(new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF)));
+            int grip = Sc(6);
+            bool right = pt.X >= ClientSize.Width - grip;
+            bool bottom = pt.Y >= ClientSize.Height - grip;
+            bool left = pt.X < grip;
+            bool top = pt.Y < grip;
+            int hit = 0;
+            if (bottom && right) hit = 17;      // HTBOTTOMRIGHT
+            else if (bottom && left) hit = 16;  // HTBOTTOMLEFT
+            else if (top && right) hit = 14;    // HTTOPRIGHT
+            else if (top && left) hit = 13;     // HTTOPLEFT
+            else if (right) hit = 11;           // HTRIGHT
+            else if (bottom) hit = 15;          // HTBOTTOM
+            else if (left) hit = 10;            // HTLEFT
+            else if (top) hit = 12;             // HTTOP
+            if (hit != 0) m.Result = (IntPtr)hit;
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            // иконка приложения (масштабируется вместе с формой под DPI)
-            int titleH = Sc(TitleH);
-            int sideW = Sc(SidebarW);
-            int footH = Sc(FooterH);
-            int iconSz = Sc(22);
-            var iconR = new Rectangle(Sc(12), Sc(13), iconSz, iconSz);
-            Rectangle gr = new Rectangle(0, 0, Width, Height);
-            using (var path = UiTheme.RoundRect(iconR, Sc(7)))
-            using (var brush = new LinearGradientBrush(gr, UiTheme.Accent, Color.FromArgb(0x7C, 0x5C, 0xFF), 40f))
-                e.Graphics.FillPath(brush, path);
-            using (var pen = new Pen(Color.White, 1.8f * _dpiScale))
+            using (var pen = new Pen(UiTheme.CardBorder))
             {
-                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
-                int x = iconR.X, y = iconR.Y, s = iconSz;
-                int dx4 = Sc(4), dx7 = Sc(7), dy5 = Sc(5), dy8 = Sc(8), dy11 = Sc(11), dy14 = Sc(14), dy17 = Sc(17);
-                e.Graphics.DrawLine(pen, x + dx4, y + dy8, x + s - dx4, y + dy8);
-                e.Graphics.DrawLine(pen, x + s - dx4, y + dy8, x + s - dx7, y + dy5);
-                e.Graphics.DrawLine(pen, x + s - dx4, y + dy8, x + s - dx7, y + dy11);
-                e.Graphics.DrawLine(pen, x + s - dx4, y + dy14, x + dx4, y + dy14);
-                e.Graphics.DrawLine(pen, x + dx4, y + dy14, x + dx7, y + dy11);
-                e.Graphics.DrawLine(pen, x + dx4, y + dy14, x + dx7, y + dy17);
+                int sideW = Sc(SidebarW);
+                e.Graphics.DrawLine(pen, sideW - 1, 0, sideW - 1, ClientSize.Height);
+                e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             }
-
-            TextRenderer.DrawText(e.Graphics, "OpenSwitcher", UiTheme.Font(13f, true),
-                new Point(Sc(42), Sc(13)), UiTheme.Text);
-
-            using (var pen = new Pen(UiTheme.CardBorder))
-                e.Graphics.DrawLine(pen, 0, titleH, Width, titleH);
-            using (var pen = new Pen(UiTheme.CardBorder))
-                e.Graphics.DrawLine(pen, sideW, titleH, sideW, Height - footH);
-            using (var pen = new Pen(UiTheme.CardBorder))
-                e.Graphics.DrawLine(pen, 0, Height - footH, Width, Height - footH);
-
-            var verR = new Rectangle(Sc(16), Height - footH, Sc(300), footH);
-            TextRenderer.DrawText(e.Graphics, "OpenSwitcher 1.3.2 · Ru ⇄ En", UiTheme.Font(8.5f, false),
-                verR, UiTheme.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
             base.OnPaint(e);
         }
     }

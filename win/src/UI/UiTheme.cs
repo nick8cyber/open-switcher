@@ -41,6 +41,16 @@ namespace OpenSwitcher.UI
         public static Color Danger;
         public static Color TrackOff;
         public static Color RowHover;
+        /// <summary>v1.4.0: подложка сегментов (ChoiceSeg) и приподнятая таблетка выбора.</summary>
+        public static Color SegTrack;
+        public static Color SegThumb;
+        /// <summary>Цвет мягкой тени (альфа задаётся при рисовании).</summary>
+        public static Color Shadow;
+        /// <summary>Янтарный статус «На паузе».</summary>
+        public static Color Amber;
+
+        /// <summary>Версия для подписи в окне настроек.</summary>
+        public const string AppVersion = "1.4.0";
 
         private const string KeyPersonalize = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
@@ -107,6 +117,10 @@ namespace OpenSwitcher.UI
                 Danger = FromHex("#D93A3F");
                 TrackOff = FromHex("#CDD2DB");
                 RowHover = FromHex("#F2F4F8");
+                SegTrack = FromHex("#E7E9EF");
+                SegThumb = FromHex("#FFFFFF");
+                Shadow = FromHex("#1A2233");
+                Amber = FromHex("#D08A0E");
             }
             else
             {
@@ -132,6 +146,10 @@ namespace OpenSwitcher.UI
                 Danger = FromHex("#E5484D");
                 TrackOff = FromHex("#3A3E48");
                 RowHover = FromHex("#22252C");
+                SegTrack = FromHex("#111216");
+                SegThumb = FromHex("#30343E");
+                Shadow = FromHex("#000000");
+                Amber = FromHex("#F0B43C");
             }
             var h = Changed;
             if (h != null) h();
@@ -239,6 +257,87 @@ namespace OpenSwitcher.UI
         {
             return (int)Math.Round(px * GetDpiScale(c));
         }
+
+        private static float _uiScale;
+
+        /// <summary>v1.4.0: системный DPI-коэффициент (manifest dpiAware=true — один на процесс).
+        /// Окна UI v2 строятся сразу в масштабированных пикселях через Px().</summary>
+        public static float UiScale
+        {
+            get
+            {
+                if (_uiScale <= 0f)
+                {
+                    float k = 1f;
+                    try
+                    {
+                        using (var g = Graphics.FromHwnd(IntPtr.Zero))
+                            if (g.DpiX > 0) k = g.DpiX / 96f;
+                    }
+                    catch (Exception) { k = 1f; }
+                    _uiScale = k < 1f ? 1f : k;
+                }
+                return _uiScale;
+            }
+        }
+
+        /// <summary>Логические 96-dpi пиксели -> реальные.</summary>
+        public static int Px(int logical)
+        {
+            return (int)Math.Round(logical * UiScale);
+        }
+
+        public static float PxF(float logical)
+        {
+            return logical * UiScale;
+        }
+
+        /// <summary>Squircle-приближение: скругление ~30% стороны.</summary>
+        public static GraphicsPath Squircle(Rectangle r)
+        {
+            int rad = (int)Math.Round(Math.Min(r.Width, r.Height) * 0.30);
+            return RoundRect(r, Math.Max(2, rad));
+        }
+
+        /// <summary>Мягкая тень под приподнятым элементом (несколько полупрозрачных слоёв).</summary>
+        public static void FillSoftShadow(Graphics g, Rectangle r, int radius, int spread)
+        {
+            if (spread < 1) spread = 1;
+            int baseAlpha = IsLight ? 14 : 40;
+            for (int i = spread; i >= 1; i--)
+            {
+                var sr = new Rectangle(r.X - i + 1, r.Y - i + 2, r.Width + (i - 1) * 2, r.Height + (i - 1) * 2);
+                int a = baseAlpha * (spread - i + 1) / spread;
+                using (var p = RoundRect(sr, radius + i - 1))
+                using (var b = new SolidBrush(Color.FromArgb(a, Shadow)))
+                    g.FillPath(b, p);
+            }
+        }
+
+        /// <summary>Цветной squircle-значок приложения со стрелками ⇄.</summary>
+        public static void DrawAppBadge(Graphics g, Rectangle r)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = Squircle(r))
+            using (var brush = new LinearGradientBrush(new Rectangle(r.X, r.Y, r.Width + 1, r.Height + 1),
+                Accent, Color.FromArgb(0x7C, 0x5C, 0xFF), 60f))
+                g.FillPath(brush, path);
+            float s = r.Width;
+            float x = r.X, y = r.Y;
+            using (var pen = new Pen(Color.White, Math.Max(1.4f, s / 13f)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                float l = x + s * 0.24f, rr = x + s * 0.76f, a = s * 0.15f;
+                float y1 = y + s * 0.38f, y2 = y + s * 0.64f;
+                g.DrawLine(pen, l, y1, rr, y1);
+                g.DrawLine(pen, rr, y1, rr - a, y1 - a);
+                g.DrawLine(pen, rr, y1, rr - a, y1 + a);
+                g.DrawLine(pen, rr, y2, l, y2);
+                g.DrawLine(pen, l, y2, l + a, y2 - a);
+                g.DrawLine(pen, l, y2, l + a, y2 + a);
+            }
+        }
     }
 
     /// <summary>Векторные пиктограммы (штриховые, скруглённые).</summary>
@@ -286,7 +385,16 @@ namespace OpenSwitcher.UI
                     double d = rad * 0.707;
                     g.DrawLine(pen, (float)(cx - d), (float)(cy - d), (float)(cx + d), (float)(cy + d));
                 }
-                else if (name == "sys") // шестерёнка
+                else if (name == "dict") // книга — словарь и программы
+                {
+                    var page = new Rectangle(cx - rad + 1, cy - rad + 1, rad * 2 - 2, rad * 2 - 2);
+                    using (var p2 = UiTheme.RoundRect(page, 3)) g.DrawPath(pen, p2);
+                    g.DrawLine(pen, cx, page.Y + 2, cx, page.Bottom - 2);
+                    g.DrawLine(pen, page.X + 3, cy - 2, cx - 3, cy - 2);
+                    g.DrawLine(pen, cx + 3, cy - 2, page.Right - 3, cy - 2);
+                    g.DrawLine(pen, page.X + 3, cy + 2, cx - 3, cy + 2);
+                }
+                else if (name == "sys" || name == "gear") // шестерёнка
                 {
                     g.DrawEllipse(pen, cx - rad + 4, cy - rad + 4, (rad - 4) * 2, (rad - 4) * 2);
                     double r0 = (rad - 4), r1 = rad;
