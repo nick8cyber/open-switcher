@@ -140,14 +140,17 @@
      (с повторной нотификацией после ~80 мс) и безопасный `resetSettingsToDefaults` (без удаления словаря и исключений).
    - Для кнопок поповера (`↩ Вернуть`, `+ В словарь`) клики по иконке трея / телу поповера
      (`protectedUiRects` под `stateLock` с обновлением при `initItem()`, по `didMove`/`didResize`, сразу после
-     `popover.show`/`popoverDidShow` и при `popoverDidClose`, `TrayPopupHandle` / `Shell_TrayWnd` /
-     `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland` на Windows), фокус поповера,
-     **обратный возврат фокуса** в `undoApp` / `_undoHwnd`, сохранение `AXObserver` при переходе в свой UI с
+     `popover.show`/`popoverDidShow` и при `popoverDidClose` + 200 мс антидребезг toggle, `TrayPopupHandle` /
+     `Shell_TrayWnd` / `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland` на Windows без
+     `WS_EX_NOACTIVATE` с закрытием по `Deactivate`), фокус поповера, **обратный возврат фокуса** в
+     `undoApp` / `_undoHwnd` (на Windows UI вызывает `UndoRecentFromUi`/`BanRecentWordFromUi` строго до `Hide()`,
+     когда ещё активно право перевода foreground-фокуса), сохранение `AXObserver` при переходе в свой UI с
      проверкой хэшей окна/элемента (снимаемых на `main` через `DispatchQueue.main.async`), логическое `&&` в
      `requestSessionReset(preserveUndo:)` и дренаж `consumeSessionReset()` в `performOnTapThread`
      не разрушают точку отката и не перезаписывают `_lastExternal*`. Обновление `_lastConversion` и
      `undone = true` на macOS выполняется в `injectorQueue` строго после прохождения экран-гейта.
    - Для прогона `SelfTest` и `UITest` добавлена полная изоляция: поэкземплярное поле `storageDir`/`_storageDir`
-     (без чтения глобального `SettingsStore.dir` в `ioQueue`/`Defer`), `SettingsStore.overrideDir` / `OverrideDir`,
-     `installHooks: false, manageAutostart: false`, `flushIoForTesting()` (macOS) и `FlushDeferred()` в
-     `Engine.Dispose()` (Windows), вызываемые до удаления временной папки.
+     (без чтения глобального `SettingsStore.dir` в `ioQueue`/`Defer`), `SettingsStore.overrideDir` / `OverrideDir`
+     (задаётся в `UITest` до `SettingsStore.load()`), `installHooks: false, manageAutostart: false`,
+     `setLastExternalAppForTesting` / `SetLastExternalAppForTesting`, `flushIoForTesting()` (macOS) и
+     `FlushDeferred()` перед проверкой файлов и `Engine.Dispose()` (Windows) до удаления временной папки.
