@@ -992,7 +992,7 @@ eh yo vs id ip os ui ux qa ai pr hr js ts py sh db ci cd vm ml dl cv tv pc io re
 Оба списка (v1.3.1) совпадают 1-в-1 в `WordDict.swift` и `WordDict.cs`.
 
 ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs`,
-`DefaultsV`, `Paused`) переживают мгновенное автосохранение из окна настроек (`applySettingsFromModel` / `ApplyLive`
+`DefaultsV`, `Paused`) переживают мгновенное автосохранение из окна настроек (`autosaveSettings` / `AutoSave`
 собирает снепшот с копией из `engine.s`). Авто-паст через `PasteConvertApps`
 выведен из эксплуатации (см. §20 и `ADR-004`).
 
@@ -1434,6 +1434,6 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - Офскрин `UITest` — инструмент визуальной проверки для macOS (приёмка UI Windows — ручная). Для исключения чтения или записи рабочего профиля пользователя `UITest` задаёт временный `SettingsStore.overrideDir` **до** вызова `SettingsStore.load()` (с очисткой папки при выходе) и создаёт `Engine(settings, installHooks: false, manageAutostart: false)`.
    - Размер окна настроек по умолчанию `680×520`; поддерживаемые значения `UI_PAGE`: `0` = Основное, `1` = Клавиши, `2` = Словарь и программы, `3` = Система, `popover` = `StatusPopoverView` (`308×440`, опциональные `UI_HEIGHT`, `UI_DEMO_CONV=1`, `UI_PAUSED=1`, `UI_PERMS_BANNER=1`), `onboarding` = `OnboardingView`.
 3. **Версия `1.4.0` и документация:**
-   - Версия `1.4.0` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `SettingsForm.cs`.
+   - Версия `1.4.0` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `UiTheme.cs` (`AppVersion`, рисуется в `Controls.cs`).
    - Синхронно обновлены `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `docs/adr/ADR-005-input-injection-undo-and-concurrency.md`.
    - Все `.cs` файлы в `win/src/**/*.cs` соблюдают строгий C# 5 (без `$""`, `?.`, `?[]`, `nameof`, `out var`, expression-bodied членов и конфликта имён `CS0136`).
