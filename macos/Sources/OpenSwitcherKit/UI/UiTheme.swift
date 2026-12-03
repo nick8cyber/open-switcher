@@ -32,6 +32,17 @@ public final class UiTheme {
     public private(set) var danger: NSColor = .clear
     public private(set) var trackOff: NSColor = .clear
     public private(set) var rowHover: NSColor = .clear
+    /// v1.4.0 (§24.5): «приподнятая таблетка» ChoiceSeg / сегмента раскладки поповера
+    /// (Apple Control Center pill) — дорожка, плашка выбранного варианта и её мягкая тень.
+    /// Синей обводки у выбранной плашки нет.
+    public private(set) var segTrack: NSColor = .clear
+    public private(set) var segThumb: NSColor = .clear
+    public private(set) var segShadow: NSColor = .clear
+    /// Фон поповера меню-бара и мягкий фон карточек внутри него.
+    public private(set) var popoverBg: NSColor = .clear
+    public private(set) var popoverCard: NSColor = .clear
+    /// Мягкая янтарная плашка «Нужны системные разрешения».
+    public private(set) var warnSoft: NSColor = .clear
 
     public var isLight: Bool { light }
 
@@ -66,6 +77,10 @@ public final class UiTheme {
             paused1 = UiTheme.hex("#B4BAC5"); paused2 = UiTheme.hex("#8B919D")
             ok = UiTheme.hex("#1FA463"); warn = UiTheme.hex("#C78A12"); danger = UiTheme.hex("#D93A3F")
             trackOff = UiTheme.hex("#CDD2DB"); rowHover = UiTheme.hex("#F2F4F8")
+            segTrack = UiTheme.hex("#E6E8EE"); segThumb = UiTheme.hex("#FFFFFF")
+            segShadow = NSColor.black.withAlphaComponent(0.14)
+            popoverBg = UiTheme.hex("#F6F7FA"); popoverCard = UiTheme.hex("#FFFFFF")
+            warnSoft = UiTheme.hex("#FFF4DC")
         } else {
             bg = UiTheme.hex("#141519"); sidebarBg = UiTheme.hex("#101114"); card = UiTheme.hex("#1C1E24")
             cardBorder = UiTheme.hex("#2A2D35"); input = UiTheme.hex("#121317"); inputBorder = UiTheme.hex("#31353F")
@@ -75,6 +90,10 @@ public final class UiTheme {
             paused1 = UiTheme.hex("#4B4F59"); paused2 = UiTheme.hex("#35383F")
             ok = UiTheme.hex("#3FBF7F"); warn = UiTheme.hex("#E8B341"); danger = UiTheme.hex("#E5484D")
             trackOff = UiTheme.hex("#3A3E48"); rowHover = UiTheme.hex("#22252C")
+            segTrack = UiTheme.hex("#0F1013"); segThumb = UiTheme.hex("#30343D")
+            segShadow = NSColor.black.withAlphaComponent(0.45)
+            popoverBg = UiTheme.hex("#18191E"); popoverCard = UiTheme.hex("#22242B")
+            warnSoft = UiTheme.hex("#3A2F17")
         }
         DispatchQueue.main.async { [weak self] in self?.changed?() }
     }
@@ -88,6 +107,12 @@ public final class UiTheme {
                        green: CGFloat((r >> 8) & 0xFF) / 255,
                        blue: CGFloat(r & 0xFF) / 255, alpha: 1)
     }
+
+    /// Геометрия «приподнятой таблетки» (ChoiceSeg и сегмент раскладки поповера).
+    public static let segTrackRadius: CGFloat = 9
+    public static let segThumbRadius: CGFloat = 7
+    public static let segShadowRadius: CGFloat = 2.5
+    public static let segShadowY: CGFloat = 1
 
     /// Swift-совместимый локальный доступ к палитре (для SwiftUI).
     public static var current: UiTheme { shared }
