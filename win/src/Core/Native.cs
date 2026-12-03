@@ -31,6 +31,7 @@ namespace OpenSwitcher.Core
         public const int WM_PASTE = 0x0302;
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_RBUTTONDOWN = 0x0204;
+        public const uint GA_ROOT = 2;
 
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate void WinEventProc(IntPtr hHook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
@@ -141,5 +142,11 @@ namespace OpenSwitcher.Core
         [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
         // GWL_STYLE = -16; из LL-хука можно (одна syscall, без UIA-маршалинга)
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+        // v1.4.0 (§24.4): фокус поповера трея и защита отката от кликов по трею
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentProcessId();
     }
 }

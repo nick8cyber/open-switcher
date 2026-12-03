@@ -7,6 +7,33 @@ using System.Windows.Forms;
 
 namespace OpenSwitcher.Core
 {
+    /// <summary>v1.4.0 (§24.4): последняя замена для карточки окна трея. Объявлена на уровне
+    /// пространства имён (вне class Engine), чтобы свойство Engine.LastConversion не
+    /// конфликтовало с вложенным типом (CS0102). WordToBan — одиночное набранное слово без
+    /// ретро-префикса (null для многословных флипов); CanUndo — была ли поставлена точка
+    /// отката (false для FixOnEnter, !injOk и конвертации выделения).</summary>
+    public sealed class LastConversion
+    {
+        public string From { get; private set; }
+        public string To { get; private set; }
+        public string WordToBan { get; private set; }
+        public bool CanUndo { get; private set; }
+        public DateTime At { get; private set; }
+        public bool WasAuto { get; private set; }
+        public bool Undone { get; set; }
+        public bool AddedToStopList { get; set; }
+
+        public LastConversion(string from, string to, string wordToBan, bool canUndo, bool wasAuto)
+        {
+            From = from ?? "";
+            To = to ?? "";
+            WordToBan = string.IsNullOrEmpty(wordToBan) ? null : wordToBan;
+            CanUndo = canUndo;
+            At = DateTime.Now;
+            WasAuto = wasAuto;
+        }
+    }
+
     /// <summary>
     /// Сердце программы: низкоуровневые хуки, буфер слова, детект неверной раскладки,
     /// исполнение исправлений (по Enter, по концу слова, хоткеями, double-Shift).
@@ -94,6 +121,12 @@ namespace OpenSwitcher.Core
         private List<KeyRec> _undoTail = new List<KeyRec>(); // хвост: что юзер напечатал после замены
         private bool _undoTailBroken;        // хвост испорчен (enter/cap) — откат запрещён
 
+        // v1.4.0 (§24.2): физическое (не-injected) состояние Ctrl и Z — для точного автоповтора
+        // Ctrl+Z и восстановления удержанного Ctrl после отката
+        private bool _physLCtrlDown;
+        private bool _physRCtrlDown;
+        private bool _physZDown;
+
         // компенсация лага смены раскладки после тапа Shift
         private bool _gapActive;
         private IntPtr _gapHkl;              // целевая раскладка
@@ -112,9 +145,15 @@ namespace OpenSwitcher.Core
         // конвертировать даже при сомнительном скоринге
         private readonly HashSet<string> _accepted = new HashSet<string>();
 
+        /// <summary>v1.4.0 (§24.4): рабочий каталог экземпляра, фиксируется при создании —
+        /// все пути и отложенные записи (Defer) используют только его.</summary>
+        private readonly string _storageDir = SettingsStore.Dir;
+        private readonly bool _hooksInstalled;
+        private readonly bool _manageAutostart;
+
         private string LearnedPath
         {
-            get { return System.IO.Path.Combine(SettingsStore.Dir, "learned.txt"); }
+            get { return System.IO.Path.Combine(_storageDir, "learned.txt"); }
         }
 
         // состояние переднего окна
@@ -128,6 +167,18 @@ namespace OpenSwitcher.Core
         // дескрипторы собственного UI (настройки): исключаем автоисправление вне "песочницы"
         public IntPtr UiFormHandle;
         public IntPtr SandboxHandle;
+        /// <summary>v1.4.0: окно трея (TrayPopupForm) — клики и фокус в нём не ломают откат.</summary>
+        public IntPtr TrayPopupHandle;
+
+        // v1.4.0 (§24.4): последнее ВНЕШНЕЕ окно (не своё и не трей) — для карточки трея
+        private IntPtr _lastExternalHwnd;
+        private string _lastExternalProc = "";
+        private IntPtr _ownCacheHwnd;
+        private bool _ownCacheVal;
+        private static readonly uint OwnPid = Native.GetCurrentProcessId();
+
+        /// <summary>Последняя замена для карточки трея (null — замен ещё не было).</summary>
+        public LastConversion LastConversion { get; private set; }
 
         // ---- PasswordGuard (порт с мак): авто-конвертация не заходит в парольные поля.
         // UIA-опрос IsPassword занимает десятки мс — вызывать из LL-колбэка НЕЛЬЗЯ (Windows
@@ -144,20 +195,33 @@ namespace OpenSwitcher.Core
         public event Action<string> Info;
         /// <summary>Настройки применились (обновить трей и т.п.).</summary>
         public event Action SettingsApplied;
+        /// <summary>v1.4.0: изменилось состояние для UI (последняя замена, словарь, исключения,
+        /// раскладка). Вызывается на UI-потоке (через Defer).</summary>
+        public event Action StateChanged;
 
-        public Engine(Settings settings)
+        public Engine(Settings settings) : this(settings, true, true) { }
+
+        /// <summary>installHooks == false (SelfTest/UITest): без WH_KEYBOARD_LL / WH_MOUSE_LL /
+        /// SetWinEventHook и watchdog. manageAutostart == false: сброс настроек не трогает автозапуск.</summary>
+        public Engine(Settings settings, bool installHooks, bool manageAutostart)
         {
             S = settings;
+            _hooksInstalled = installHooks;
+            _manageAutostart = manageAutostart;
             _kbProc = KeyboardProc;
             _mouseProc = MouseProc;
             _winProc = WinEventProcHandler;
 
-            _kbHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _kbProc, IntPtr.Zero, 0);
-            _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, IntPtr.Zero, 0);
-            _winHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
-                IntPtr.Zero, _winProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
-            UpdateForeground();
+            if (installHooks)
+            {
+                _kbHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _kbProc, IntPtr.Zero, 0);
+                _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseProc, IntPtr.Zero, 0);
+                _winHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero, _winProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+                UpdateForeground();
+            }
             LoadLearned();
+            if (!installHooks) return;
 
             // watchdog: раз в 60 с переустанавливаем LL-хуки — Windows молча снимает их,
             // если колбэк хоть раз сработал медленнее таймаута (типичная «внезапная смерть»)
@@ -178,6 +242,7 @@ namespace OpenSwitcher.Core
 
         private void ReinstallHooks()
         {
+            if (!_hooksInstalled) return; // изолированный SelfTest/UITest — без хуков
             if (_kbHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_kbHook);
             if (_mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_mouseHook);
             _kbHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _kbProc, IntPtr.Zero, 0);
@@ -188,7 +253,7 @@ namespace OpenSwitcher.Core
 
         private string AcceptedPath
         {
-            get { return System.IO.Path.Combine(SettingsStore.Dir, "accepted.txt"); }
+            get { return System.IO.Path.Combine(_storageDir, "accepted.txt"); }
         }
 
         private void LoadLearned()
@@ -219,7 +284,7 @@ namespace OpenSwitcher.Core
                 string w = typed.Trim().ToLowerInvariant();
                 if (w.Length == 0 || !_rejected.Add(w)) return;
                 _accepted.Remove(w);
-                System.IO.Directory.CreateDirectory(SettingsStore.Dir);
+                System.IO.Directory.CreateDirectory(_storageDir);
                 System.IO.File.AppendAllText(LearnedPath, w + Environment.NewLine);
             }
             catch (Exception) { }
@@ -255,7 +320,7 @@ namespace OpenSwitcher.Core
                 string w = typed.Trim().ToLowerInvariant();
                 if (w.Length == 0 || !_accepted.Add(w)) return;
                 _rejected.Remove(w);
-                System.IO.Directory.CreateDirectory(SettingsStore.Dir);
+                System.IO.Directory.CreateDirectory(_storageDir);
                 System.IO.File.AppendAllText(AcceptedPath, w + Environment.NewLine);
             }
             catch (Exception) { }
@@ -267,7 +332,7 @@ namespace OpenSwitcher.Core
             {
                 if (!_accepted.Remove(typed)) return;
                 var keep = new List<string>(_accepted);
-                System.IO.Directory.CreateDirectory(SettingsStore.Dir);
+                System.IO.Directory.CreateDirectory(_storageDir);
                 System.IO.File.WriteAllLines(AcceptedPath, keep.ToArray());
             }
             catch (Exception) { }
@@ -281,6 +346,10 @@ namespace OpenSwitcher.Core
 
         public void Dispose()
         {
+            // §24.4: отложенные записи (learned.txt и т.п.) дописываем немедленно —
+            // и без Application.Run (SelfTest), и при быстром выходе
+            FlushDeferred();
+            if (_deferTimer != null) { _deferTimer.Stop(); _deferTimer.Dispose(); _deferTimer = null; }
             if (_hookWatchdog != null) { _hookWatchdog.Stop(); _hookWatchdog.Dispose(); _hookWatchdog = null; }
             StopSelTimer();
             if (_clipTimer != null) { _clipTimer.Stop(); _clipTimer.Dispose(); _clipTimer = null; }
@@ -309,8 +378,13 @@ namespace OpenSwitcher.Core
                 _autoLockedWordsTyped = 0;
                 _wordTainted = false;
                 _spaceAtCaretTick = 0; // окно дедупа пробела не переносится в другое окно
-                _undoPending = false;
-                _undoTailBroken = true;
+                // §24.4 п.4: своё окно/трей и возврат фокуса в окно отката точку отката не сбрасывают
+                if (!IsOwnOrTrayHwnd(_fgHwnd) && !(_undoPending && _fgHwnd == _undoHwnd))
+                {
+                    _undoPending = false;
+                    _undoTailBroken = true;
+                }
+                _autoRejectEligible = false;
                 _buf.Clear();
                 _tapAlone = false;
                 _anyKeySinceShift = true;
@@ -331,6 +405,12 @@ namespace OpenSwitcher.Core
             {
                 _fgProc = ProcessNameOf(pid);
                 if (!string.IsNullOrEmpty(_fgProc)) _procCache[pid] = _fgProc;
+            }
+            // §24.4: последнее внешнее окно — только не своё, не трей и не пустое
+            if (_fgHwnd != IntPtr.Zero && !string.IsNullOrEmpty(_fgProc) && !IsOwnOrTrayHwnd(_fgHwnd))
+            {
+                _lastExternalHwnd = _fgHwnd;
+                _lastExternalProc = _fgProc;
             }
 
             // раскладка поменялась вне движка (Alt+Shift / Win+Space / тап Shift) —
@@ -361,6 +441,40 @@ namespace OpenSwitcher.Core
             _expectedHwnd = _fgHwnd;
             _expectedValid = true;
             _expectGraceUntil = Environment.TickCount + 1200;
+        }
+
+        /// <summary>v1.4.0 (§24.4): окно своего процесса (настройки, окно трея) или системного
+        /// трея/панели задач Windows. Результат кэшируется по hwnd (дёшево для LL-хуков).</summary>
+        public bool IsOwnOrTrayHwnd(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            if (hwnd == UiFormHandle || hwnd == TrayPopupHandle) return true;
+            if (hwnd == _ownCacheHwnd) return _ownCacheVal;
+            bool own = false;
+            try
+            {
+                uint wpid;
+                Native.GetWindowThreadProcessId(hwnd, out wpid);
+                if (wpid != 0 && wpid == OwnPid) own = true;
+                else
+                {
+                    IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+                    if (root == IntPtr.Zero) root = hwnd;
+                    if (root == UiFormHandle || root == TrayPopupHandle) own = true;
+                    else
+                    {
+                        var sb = new StringBuilder(128);
+                        Native.GetClassName(root, sb, sb.Capacity);
+                        string cls = sb.ToString();
+                        own = cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                              cls == "NotifyIconOverflowWindow" || cls == "TopLevelWindowForOverflowXamlIsland";
+                    }
+                }
+            }
+            catch (Exception) { own = false; }
+            _ownCacheHwnd = hwnd;
+            _ownCacheVal = own;
+            return own;
         }
 
         private static string ProcessNameOf(uint pid)
@@ -580,11 +694,20 @@ namespace OpenSwitcher.Core
                     int rvk = (int)(k.vkCode & 0xFF);
                     if (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN)
                     {
-                        _isAutoRepeat = !IsModifierVk(k.vkCode) && rvk == _lastDownVk;
+                        if (rvk == 0xA2) _physLCtrlDown = true;
+                        else if (rvk == 0xA3) _physRCtrlDown = true;
+                        // Z считаем удержанной до её физического отпускания: повтор Ctrl+Z
+                        // (в т.ч. после нашей инжекции) — автоповтор, а не новый Undo
+                        bool zRepeat = rvk == 0x5A && _physZDown;
+                        if (rvk == 0x5A) _physZDown = true;
+                        _isAutoRepeat = (!IsModifierVk(k.vkCode) && rvk == _lastDownVk) || zRepeat;
                         _lastDownVk = rvk;
                     }
                     else if (msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP)
                     {
+                        if (rvk == 0xA2) _physLCtrlDown = false;
+                        else if (rvk == 0xA3) _physRCtrlDown = false;
+                        else if (rvk == 0x5A) _physZDown = false;
                         if (rvk == _lastDownVk) _lastDownVk = 0;
                         _isAutoRepeat = false;
                     }
@@ -1039,19 +1162,18 @@ namespace OpenSwitcher.Core
             // ---- дальше — только авто-логика; в исключённых приложениях глушим
             if (IsExcludedHere()) { _buf.Clear(); return true; }
 
-            // ---- Ctrl+Z сразу после автозамены: юзер отменил исправление штатным Undo редактора ->
-            //      запоминаем слово в rejected и ставим кулдаун 5 с (ТОЛЬКО если не было промежуточного ввода!)
+            // ---- v1.4.0 (§24.2): мгновенный Ctrl+Z сразу после автозамены (без промежуточного ввода)
+            //      — полный откат движком: текст + исходная раскладка + слово в rejected (Запрет №7);
+            //      физический Z глотаем, удержанный Ctrl восстанавливаем. Иначе Ctrl+Z уходит в приложение.
             if (vk == 0x5A && ctrl && !shift && !alt && !win)
             {
-                if (_undoPending && _undoFromAuto && _autoRejectEligible && !_undoTailBroken &&
-                    _keysSinceUndoPoint == 0 && unchecked(Environment.TickCount - _undoTick) < 8000)
+                if (!_isAutoRepeat && _undoPending && _undoFromAuto && _autoRejectEligible && !_undoTailBroken &&
+                    _keysSinceUndoPoint == 0 && unchecked(Environment.TickCount - _undoTick) < 8000 &&
+                    UndoBlockReason() == null)
                 {
-                    string badZ = _undoText;
-                    Log("auto-reject via Ctrl+Z: '" + badZ + "'");
-                    Defer(delegate { RememberRejected(badZ); RemoveAccepted(badZ); });
-                    _noFlipUntil = Environment.TickCount + 5000;
-                    _undoPending = false;
-                    FireInfo("Отменено: " + badZ + " · больше не исправлять");
+                    Log("auto-reject via Ctrl+Z: full undo '" + _undoText + "'");
+                    UndoLastConversion(false, true);
+                    return false;
                 }
                 _autoRejectEligible = false;
                 _buf.Clear();
@@ -1299,6 +1421,14 @@ namespace OpenSwitcher.Core
                 int msg = wParam.ToInt32();
                 if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN)
                 {
+                // §24.4 п.4: клик по окну трея / системному трею не ломает точку отката
+                bool clickOwnUi = false;
+                if (_undoPending)
+                {
+                    var ms = (Native.MSLLHOOKSTRUCT)System.Runtime.InteropServices.Marshal.PtrToStructure(
+                        lParam, typeof(Native.MSLLHOOKSTRUCT));
+                    clickOwnUi = IsOwnOrTrayHwnd(Native.WindowFromPoint(ms.pt));
+                }
                 if (_buf.Count > 0) { _lastWord = _buf.Snapshot(); } _lastWordSepVk = 0; _lastWordHwnd = IntPtr.Zero;
                 _buf.Clear();
                 _wordTainted = false;
@@ -1306,9 +1436,12 @@ namespace OpenSwitcher.Core
                 _prevSingle = null;       // каретка переехала: 'f␣' уже не перед словом
                 _spaceAtCaretTick = 0;    // и что перед ней — неизвестно (дедуп пробела снят)
                 _boundaryClean = true;    // клик в поле — как начало ввода
-                _keysSinceUndoPoint++;    // клик мог сдвинуть каретку — откат отменяем
                 _autoRejectEligible = false;
-                if (_undoPending) _undoTailBroken = true; // клик ломает откат (контракт)
+                if (!clickOwnUi)
+                {
+                    _keysSinceUndoPoint++;    // клик мог сдвинуть каретку — откат отменяем
+                    if (_undoPending) _undoTailBroken = true; // клик ломает откат (контракт)
+                }
                 }
             }
             return Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -1318,6 +1451,10 @@ namespace OpenSwitcher.Core
         {
             if (TestInjectMode)
                 Log("fg-event: hwnd=" + hwnd.ToInt64().ToString("X") + " (was " + _fgHwnd.ToInt64().ToString("X") + ")");
+            // §24.4 п.4: пустое окно (переходное состояние) ничего не сбрасывает
+            if (hwnd == IntPtr.Zero) return;
+            // своё окно / трей и возврат фокуса в окно отката сохраняют точку отката
+            bool keepUndo = IsOwnOrTrayHwnd(hwnd) || (_undoPending && hwnd == _undoHwnd);
             if (_buf.Count > 0) { _lastWord = _buf.Snapshot(); } _lastWordSepVk = 0; _lastWordHwnd = IntPtr.Zero;
             _spaceAtCaretTick = 0; // окно дедупа не переносится в другое окно
             _buf.Clear();
@@ -1325,15 +1462,19 @@ namespace OpenSwitcher.Core
             _prevSingle = null; _boundaryClean = true; // новое окно — начало ввода
             _anyKeySinceShift = true;
             _tapAlone = false;
-            _undoPending = false; // сменилось окно — откатывать нечего/небезопасно
+            if (!keepUndo)
+            {
+                _undoPending = false; // сменилось окно — откатывать нечего/небезопасно
+                _undoTailBroken = true;
+            }
             _autoRejectEligible = false;
-            _undoTailBroken = true;
             _gapActive = false; _gapBuf.Clear(); // буквы из другого окна не переносим
             // новое окно — новая сессия ввода: лок снимается
             _autoLocked = false;
             _autoLockedWordsTyped = 0;
             _expectedValid = false;
             UpdateForeground();
+            NotifyStateChanged();
         }
 
         /// <summary>Не-модификаторные тап-клавиши глотаются (Caps Lock не включает капс и т.п.).</summary>
@@ -1551,6 +1692,13 @@ namespace OpenSwitcher.Core
             return true;
         }
 
+        /// <summary>v1.4.0 (§24.1): закрытый белый список русских слов, которые реально набирают
+        /// с зажатым Shift (ALL_CAPS). Только они пробивают ворота IsAllCapsAcronym (вместо всего
+        /// ядра RU: 'LTV' -> «ДЕМ», 'KYB' -> «ЛНИ» больше не конвертируются).</summary>
+        public static readonly HashSet<string> RuShiftCapsAllowed = new HashSet<string> {
+            "что", "нет", "как", "кто", "где", "все", "всё", "так", "тут", "там", "уже", "еще", "ещё", "или", "пока", "давай", "срочно", "важно", "стоп", "хватит", "ладно", "точно", "можно", "нужно", "зачем", "почему", "когда", "куда", "привет"
+        };
+
         /// <summary>Попытка конвертации слова; manual=true — вызов явным хоткеем (игнорирует лок).
         /// resendVk — проглоченный разделитель (пробел/OEM) или Enter, который надо дослать после.</summary>
         private bool TryConvertWord(List<KeyRec> word, int resendVk, bool resendShift, bool manual)
@@ -1740,6 +1888,13 @@ namespace OpenSwitcher.Core
             _keysSinceUndoPoint = 0;
             _undoTail.Clear();
             _undoTailBroken = false;
+
+            // §24.4 п.2: карточка трея — CanUndo = _undoPending (false для Enter и !injOk),
+            // WordToBan — набранное слово без ретро-префикса
+            LastConversion = new OpenSwitcher.Core.LastConversion(
+                (retroFrom != null ? retroFrom + " " : "") + cur.Text, retroText + best.Text,
+                cur.Text.ToLowerInvariant(), _undoPending, !manual);
+            NotifyStateChanged();
 
             // Слепая авто-запись в accepted.txt по 15-секундному таймеру удалена:
             // она навсегда цементировала случайные срабатывания, исправленные юзером вручную.
@@ -2005,8 +2160,9 @@ namespace OpenSwitcher.Core
             // выученная пара (accepted) пробивает скоринг, но только если цель — чистые буквы
             if (!pass && acceptedWord && bestText == bestCore) pass = true;
 
-            // P2-3: аббревиатуры (TV, API, SQL) защищаем, НО русские слова в ALL_CAPS без английских
-            // гласных (XNJ -> ЧТО, YTN -> НЕТ, GJRF -> ПОКА) разрешаем к автоконвертации
+            // P2-3 / v1.4.0 §24.1: аббревиатуры (TV, API, SQL, LTV, KYB) защищаем; русские слова в
+            // ALL_CAPS без английских гласных ("aeiou", БЕЗ 'y': Y = Н, YTN -> НЕТ) разрешаем
+            // к автоконвертации ТОЛЬКО по закрытому списку RuShiftCapsAllowed (XNJ -> ЧТО, YTN -> НЕТ)
             if (!manual && curLang == 1 && IsAllCapsAcronym(word))
             {
                 string cLowEn = curCore.ToLowerInvariant();
@@ -2017,7 +2173,7 @@ namespace OpenSwitcher.Core
                     if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') { hasEnVowel = true; break; }
                 }
                 bool isRuCapsWord = wordCount >= 3 && bestLang == 0 && !hasEnVowel &&
-                    d.FuzzyNeighbor == null && !curInAnyDict && WordDict.HasCore(bestCore, 0);
+                    d.FuzzyNeighbor == null && !curInAnyDict && RuShiftCapsAllowed.Contains(bestCore.ToLowerInvariant());
                 if (!isRuCapsWord)
                 {
                     d.Reason = "all-caps acronym ('" + curText + "')";
@@ -2347,8 +2503,9 @@ namespace OpenSwitcher.Core
             bool paused = S.Paused;
             Defer(delegate
             {
-                SettingsStore.Save(S);
+                SettingsStore.Save(S, _storageDir);
                 Apply(S); // обновит тултип трея и статус-карточку
+                NotifyStateChanged();
             });
             FireInfo(paused ? "Автоисправление выключено" : "Автоисправление включено");
         }
@@ -2356,6 +2513,11 @@ namespace OpenSwitcher.Core
         /// <summary>Можно ли откатить последнюю замену прямо сейчас: null — да, иначе причина
         /// ("nothing pending", "tail broken", "other window", "other focus", "stale").</summary>
         private string UndoBlockReason()
+        {
+            return UndoBlockReason(15000);
+        }
+
+        private string UndoBlockReason(int maxAgeMs)
         {
             if (!_undoPending) return "nothing pending";
             // хвост знает всё, что напечатано после замены (до 16 клавиш) —
@@ -2366,7 +2528,7 @@ namespace OpenSwitcher.Core
             // то же окно, но другой фокус ввода (второе поле формы) — откат уйдёт в чужое поле
             if (_undoFocus != IntPtr.Zero && _fgFocus != IntPtr.Zero && _undoFocus != _fgFocus) return "other focus";
             int age = unchecked(Environment.TickCount - _undoTick);
-            if (age < 0 || age > 15000) return "stale";
+            if (age < 0 || age > maxAgeMs) return "stale";
             return null;
         }
 
@@ -2382,11 +2544,27 @@ namespace OpenSwitcher.Core
             }
         }
 
-        /// <summary>Отмена последней автозамены: вернуть исходное слово и раскладку.</summary>
-        public void UndoLastConversion()
+        /// <summary>Отмена последней замены: вернуть исходное слово и раскладку.
+        /// skipLearn — не писать в learned.txt («Возвращено: …»); restoreHeldCtrl — после
+        /// инжекции вернуть KEYDOWN физически удержанного Ctrl (Ctrl+Z, InputMode == 0);
+        /// maxAgeMs — окно жизни точки отката (UI — 30 с); fromUi/silentOnBlock — текст отказа
+        /// для окна трея / тихий отказ.</summary>
+        public void UndoLastConversion(bool skipLearn = false, bool restoreHeldCtrl = false, int maxAgeMs = 15000,
+                                       bool fromUi = false, bool silentOnBlock = false)
         {
-            string block = UndoBlockReason();
-            if (block != null) { Log("undo skip: " + block); FireInfo(UndoBlockMessage(block)); return; }
+            string block = UndoBlockReason(maxAgeMs);
+            if (block != null)
+            {
+                Log("undo skip: " + block);
+                if (!silentOnBlock)
+                    FireInfo(fromUi ? "Нельзя вернуть: текст или окно изменились" : UndoBlockMessage(block));
+                return;
+            }
+
+            _autoRejectEligible = false;
+            _undoPending = false;
+            _noFlipUntil = Environment.TickCount + 5000;
+            if (LastConversion != null) LastConversion.Undone = true;
 
             TextConverter.ReleaseModifiers();
             TextConverter.InjectMode = S.InputMode;
@@ -2411,10 +2589,22 @@ namespace OpenSwitcher.Core
                 _autoLocked = true;
                 _autoLockedWordsTyped = 0;
             }
-            string learned = _undoText;
-            Defer(delegate { RememberRejected(learned); RemoveAccepted(learned); }); // слово больше не автозаменяем
-            FireInfo("Отменено: " + restore + " · больше не исправлять");
-            _undoPending = false;
+            // §24.2: ReleaseModifiers отпустил Ctrl логически — возвращаем удержанный физически,
+            // иначе следующее Z при зажатом Ctrl впечатается голой 'z'/'я'
+            if (restoreHeldCtrl && S.InputMode == 0 && (_physLCtrlDown || _physRCtrlDown))
+                TextConverter.RestoreHeldControl(_physLCtrlDown, _physRCtrlDown);
+            if (!skipLearn)
+            {
+                string learned = _undoText;
+                Defer(delegate { RememberRejected(learned); RemoveAccepted(learned); }); // слово больше не автозаменяем
+                if (LastConversion != null) LastConversion.AddedToStopList = true;
+                FireInfo("Отменено: " + restore + " · больше не исправлять");
+            }
+            else
+            {
+                FireInfo("Возвращено: " + restore);
+            }
+            NotifyStateChanged();
         }
 
         /// <summary>Забыть изученные слова (accepted/rejected).</summary>
@@ -2424,7 +2614,7 @@ namespace OpenSwitcher.Core
             _accepted.Clear();
             try
             {
-                System.IO.Directory.CreateDirectory(SettingsStore.Dir);
+                System.IO.Directory.CreateDirectory(_storageDir);
                 System.IO.File.WriteAllText(LearnedPath, "");
                 System.IO.File.WriteAllText(AcceptedPath, "");
             }
@@ -2588,6 +2778,8 @@ namespace OpenSwitcher.Core
             _lastWordHwnd = _fgHwnd;
             _lastWordSepVk = trailSepVk;
             _lastWordSepShift = trailSepShift;
+            LastConversion = new OpenSwitcher.Core.LastConversion(cur.Text, targetText, cur.Text.ToLowerInvariant(), true, false);
+            NotifyStateChanged();
 
             if (instantAutoReject)
             {
@@ -2934,7 +3126,21 @@ namespace OpenSwitcher.Core
             // P0-5: восстанавливаем ИСХОДНЫЙ _selBaseline, а не text (выделенное слово)!
             if (S.RestoreClipboard && _selBaseline != null) ScheduleClipboardRestore(_selBaseline);
 
-            if (converted != text) FireConverted(text, converted);
+            if (converted != text)
+            {
+                FireConverted(text, converted);
+                // §24.4 п.2: однострочное выделение <= 60 символов — в карточку трея (без отката)
+                if (text.Length <= 60 && text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
+                {
+                    string selTrim = text.Trim();
+                    bool singleWord = selTrim.Length > 0;
+                    for (int wi = 0; wi < selTrim.Length && singleWord; wi++)
+                        if (char.IsWhiteSpace(selTrim[wi])) singleWord = false;
+                    LastConversion = new OpenSwitcher.Core.LastConversion(text, converted,
+                        singleWord ? selTrim.ToLowerInvariant() : null, false, false);
+                    NotifyStateChanged();
+                }
+            }
             else FireInfo("Раскладка уже верная");
         }
 
@@ -3026,6 +3232,230 @@ namespace OpenSwitcher.Core
             return Cursor.Position;
         }
 
+
+        // ------------------------------------------------------------------ v1.4.0: публичный UI API (§24.4)
+
+        /// <summary>Уведомить UI (StateChanged) на UI-потоке вне колбэков хуков.</summary>
+        private void NotifyStateChanged()
+        {
+            Defer(delegate
+            {
+                var d = StateChanged;
+                if (d != null) d();
+            });
+        }
+
+        /// <summary>Основной ключ (имя процесса с .exe) последнего внешнего окна.</summary>
+        public string LastExternalAppName
+        {
+            get { return string.IsNullOrEmpty(_lastExternalProc) ? (_fgProc ?? "") : _lastExternalProc; }
+        }
+
+        private static string NormalizeAppKey(string s)
+        {
+            return (s ?? "").Trim().ToLowerInvariant();
+        }
+
+        private static List<string> ParseExclusions(string raw)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return list;
+            foreach (string part in raw.ToLowerInvariant().Split(new[] { ',', ';' }))
+            {
+                string p = part.Trim();
+                if (p.Length > 0 && !list.Contains(p)) list.Add(p);
+            }
+            return list;
+        }
+
+        public bool IsAppExcluded(string procName)
+        {
+            string key = NormalizeAppKey(procName);
+            if (key.Length == 0) return false;
+            return ParseExclusions(S.Exclusions).Contains(key);
+        }
+
+        public void SetAppExcluded(string procName, bool excluded)
+        {
+            string key = NormalizeAppKey(procName);
+            if (key.Length == 0) return;
+            List<string> list = ParseExclusions(S.Exclusions);
+            list.Remove(key);
+            if (excluded) list.Add(key);
+            S.Exclusions = string.Join(",", list.ToArray());
+            SettingsStore.Save(S, _storageDir);
+            Apply(S);
+            NotifyStateChanged();
+        }
+
+        public bool IsLastExternalAppExcluded()
+        {
+            return IsAppExcluded(LastExternalAppName);
+        }
+
+        /// <summary>Переключает исключение последнего внешнего приложения; возвращает новое
+        /// состояние (true — автозамена в нём выключена).</summary>
+        public bool ToggleLastExternalAppExclusion()
+        {
+            string key = NormalizeAppKey(LastExternalAppName);
+            if (key.Length == 0) return false;
+            bool next = !IsAppExcluded(key);
+            SetAppExcluded(key, next);
+            return next;
+        }
+
+        /// <summary>Отсортированная копия личного стоп-словаря (learned.txt).</summary>
+        public List<string> GetRejectedWords()
+        {
+            var list = new List<string>(_rejected);
+            list.Sort(StringComparer.Ordinal);
+            return list;
+        }
+
+        public void AddRejectedWord(string word)
+        {
+            string w = (word ?? "").Trim().ToLowerInvariant();
+            if (w.Length == 0) return;
+            _rejected.Add(w);
+            _accepted.Remove(w);
+            WriteLearnedFiles(true);
+            NotifyStateChanged();
+        }
+
+        public void RemoveRejectedWord(string word)
+        {
+            string w = (word ?? "").Trim().ToLowerInvariant();
+            if (w.Length == 0) return;
+            if (_rejected.Remove(w)) WriteLearnedFiles(false);
+            NotifyStateChanged();
+        }
+
+        /// <summary>Синхронная атомарная перезапись learned.txt (и accepted.txt) в _storageDir.</summary>
+        private void WriteLearnedFiles(bool withAccepted)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(_storageDir);
+                WriteAllLinesAtomic(LearnedPath, GetRejectedWords());
+                if (withAccepted)
+                {
+                    var acc = new List<string>(_accepted);
+                    acc.Sort(StringComparer.Ordinal);
+                    WriteAllLinesAtomic(AcceptedPath, acc);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static void WriteAllLinesAtomic(string path, List<string> lines)
+        {
+            string tmp = path + ".tmp";
+            System.IO.File.WriteAllLines(tmp, lines.ToArray());
+            if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+            System.IO.File.Move(tmp, path);
+        }
+
+        /// <summary>«↩ Вернуть» в окне трея. Вызывать ДО TrayPopupForm.Hide(), пока окно трея
+        /// владеет правом перевода фокуса: возвращает фокус в окно отката, через ~70 мс
+        /// откатывает текст и раскладку без записи в learned.txt.</summary>
+        public void UndoRecentFromUi()
+        {
+            RefocusUndoWindow();
+            RunAfter(70, delegate { UndoLastConversion(true, false, 30000, true, false); });
+        }
+
+        /// <summary>«+ В словарь»: слово всегда уходит в стоп-словарь; если точка отката ещё
+        /// жива (≤ 30 с) — дополнительно тихо откатывает текст и раскладку. Вызывать до Hide().</summary>
+        public void BanRecentWordFromUi()
+        {
+            LastConversion lc = LastConversion;
+            if (lc == null || string.IsNullOrEmpty(lc.WordToBan)) return;
+            AddRejectedWord(lc.WordToBan);
+            lc.AddedToStopList = true;
+            NotifyStateChanged();
+            if (!lc.CanUndo || lc.Undone) return;
+            int age = unchecked(Environment.TickCount - _undoTick);
+            if (!_undoPending || _undoTailBroken || age < 0 || age > 30000 || _undoHwnd == IntPtr.Zero ||
+                !Native.IsWindow(_undoHwnd))
+                return;
+            RefocusUndoWindow();
+            RunAfter(70, delegate { UndoLastConversion(true, false, 30000, true, true); });
+        }
+
+        private void RefocusUndoWindow()
+        {
+            if (_undoPending && _undoHwnd != IntPtr.Zero && Native.IsWindow(_undoHwnd))
+                Native.SetForegroundWindow(_undoHwnd);
+        }
+
+        /// <summary>Однократный WinForms-таймер (UI-поток).</summary>
+        private static void RunAfter(int ms, Action action)
+        {
+            var t = new System.Windows.Forms.Timer { Interval = Math.Max(1, ms) };
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                try { action(); }
+                catch (Exception) { }
+            };
+            t.Start();
+        }
+
+        private IntPtr ExternalTargetHwnd()
+        {
+            if (_lastExternalHwnd != IntPtr.Zero && Native.IsWindow(_lastExternalHwnd)) return _lastExternalHwnd;
+            return _fgHwnd;
+        }
+
+        /// <summary>Язык раскладки последнего внешнего окна: 0 = РУС, 1 = ENG, -1 = неизвестно.</summary>
+        public int GetExternalLayoutLang()
+        {
+            IntPtr hwnd = ExternalTargetHwnd();
+            IntPtr hkl = LayoutService.GetForegroundHkl(hwnd);
+            if (hkl == IntPtr.Zero) return -1;
+            var probe = new List<KeyRec>();
+            probe.Add(new KeyRec(0x41, false, false));
+            return LanguageTables.LangOf(LayoutService.Render(hkl, probe));
+        }
+
+        /// <summary>Явное переключение раскладки из окна трея (0 = РУС, 1 = ENG) — для последнего
+        /// внешнего окна, без закрытия окна трея; повторный StateChanged через ~80 мс.</summary>
+        public void SwitchLayoutExplicit(int lang)
+        {
+            IntPtr target = LayoutService.FindLayoutByLang(lang);
+            if (target == IntPtr.Zero)
+            {
+                FireInfo(lang == 0 ? "Русская раскладка не найдена" : "Английская раскладка не найдена");
+                return;
+            }
+            IntPtr hwnd = ExternalTargetHwnd();
+            LayoutService.SwitchForegroundTo(hwnd, target);
+            if (hwnd == _fgHwnd) ExpectLayout(target);
+            _noFlipUntil = Environment.TickCount + 450;
+            if (S.LockAutoAfterManualSwitch)
+            {
+                _autoLocked = true;
+                _autoLockedWordsTyped = 0;
+            }
+            NotifyStateChanged();
+            RunAfter(80, delegate { NotifyStateChanged(); });
+        }
+
+        /// <summary>Сброс к заводским настройкам: learned.txt, accepted.txt и Exclusions сохраняются.</summary>
+        public void ResetSettingsToDefaults()
+        {
+            Settings cur = S;
+            var d = new Settings();
+            d.Exclusions = cur.Exclusions;
+            d.DefaultsV = cur.DefaultsV;
+            if (_manageAutostart && cur.StartWithWindows != d.StartWithWindows)
+                OpenSwitcher.Program.SetAutostart(d.StartWithWindows);
+            SettingsStore.Save(d, _storageDir);
+            Apply(d);
+            NotifyStateChanged();
+        }
+
         // отложенная очередь: хук не должен заниматься плашками/файлами/сохранением,
         // иначе Windows режет события клавиатуры («работает через раз»)
         private readonly Queue<Action> _deferred = new Queue<Action>();
@@ -3042,7 +3472,8 @@ namespace OpenSwitcher.Core
             }
         }
 
-        private void FlushDeferred()
+        /// <summary>Немедленно выполнить отложенную очередь (Dispose, SelfTest).</summary>
+        public void FlushDeferred()
         {
             while (_deferred.Count > 0)
             {
@@ -3088,8 +3519,8 @@ namespace OpenSwitcher.Core
             if (_logBuf.Count == 0) return;
             try
             {
-                System.IO.Directory.CreateDirectory(SettingsStore.Dir);
-                string p = System.IO.Path.Combine(SettingsStore.Dir, "log.txt");
+                System.IO.Directory.CreateDirectory(_storageDir);
+                string p = System.IO.Path.Combine(_storageDir, "log.txt");
                 if (System.IO.File.Exists(p) && new System.IO.FileInfo(p).Length > 2 * 1024 * 1024)
                     System.IO.File.WriteAllText(p, "");
                 System.IO.File.AppendAllLines(p, _logBuf);

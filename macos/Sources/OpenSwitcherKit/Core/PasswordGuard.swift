@@ -70,21 +70,28 @@ public enum PasswordGuard {
     public static func selectedText() -> String? {
         dispatchPrecondition(condition: .onQueue(.main))
         guard let axEl = focusedElementOnMain() else { return nil }
+        // v1.4.0 (§24.3): браузеры/Electron отдают "" на внешнем контейнере, а реальное
+        // выделение — на фокусном/дочернем элементе. Пустой ответ внешнего не финален:
+        // проверяем childEl; "" возвращаем, только если никто не дал непустую строку
+        // (§17 п.24: deselectIfOursOnMain не шлёт лишний Right), nil — AX-немое приложение.
+        var sawEmptySuccess = false
         var value: CFTypeRef?
         if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString,
                                          &value) == .success,
            let s = value as? String {
-            return s
+            if !s.isEmpty { return s }
+            sawEmptySuccess = true
         }
         if let (childEl, _) = readTextElementAndValue(axEl), childEl !== axEl {
             var cval: CFTypeRef?
             if AXUIElementCopyAttributeValue(childEl, kAXSelectedTextAttribute as CFString,
                                              &cval) == .success,
                let cs = cval as? String {
-                return cs
+                if !cs.isEmpty { return cs }
+                sawEmptySuccess = true
             }
         }
-        return nil
+        return sawEmptySuccess ? "" : nil
     }
 
     private static func focusedElementOnMain() -> AXUIElement? {
