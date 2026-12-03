@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,6 +10,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let engine: Engine
     private let uiModel: SettingsUiModel = SettingsUiModel()
     private var keyMonitor: Any?
+    private var themeSub: AnyCancellable?
+    private var observers: [NSObjectProtocol] = []
     public var onClose: (() -> Void)?
 
     public static let defaultSize = NSSize(width: 680, height: 520)
@@ -39,11 +42,34 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window.center()
         engine.uiSettingsActive = true
         installEscMonitor()
+        syncAppearance()
+        // смена темы (выбор в настройках, системная тема, сброс к заводским):
+        // objectWillChange приходит до перерисовки — appearance догоняем на следующем тике
+        themeSub = ThemeEnv.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.syncAppearance() }
+        }
+        let nc = NotificationCenter.default
+        for name in ["os.stateChanged", "os.paused"] {
+            observers.append(nc.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                self?.syncAppearance()
+            })
+        }
     }
 
     public required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+    }
+
+    /// Оформление окна (светофоры, системные контролы, поля) — по выбранной теме.
+    private func syncAppearance() {
+        let name: NSAppearance.Name = UiTheme.shared.isLight ? .aqua : .darkAqua
+        if window?.appearance?.name != name { window?.appearance = NSAppearance(named: name) }
+    }
+
     public func show() {
+        syncAppearance()
         window?.makeKeyAndOrderFront(nil)
         if let f = window?.frame {
             engine.logLine(String(format: "settings show: %.0fx%.0f", f.width, f.height))
@@ -74,6 +100,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
         engine.uiSettingsActive = false
         engine.sandboxFocused = false
+        themeSub = nil
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+        observers.removeAll()
         // окно закрывается — освобождаем ссылку в статус-айтеме через замыкание
         onClose?()
     }
@@ -214,13 +243,19 @@ struct SaveIndicator: View {
 }
 
 struct AppIconView: NSViewRepresentable {
+    /// Градиент иконки зависит от акцента темы — перерисовываем при её смене.
+    @ObservedObject private var theme = ThemeEnv.shared
+
     func makeNSView(context: Context) -> NSImageView {
         let iv = NSImageView()
         iv.image = StatusItemService.makeIcon()
         iv.imageScaling = .scaleProportionallyUpOrDown
         return iv
     }
-    func updateNSView(_ nsView: NSImageView, context: Context) {}
+    func updateNSView(_ nsView: NSImageView, context: Context) {
+        _ = theme.t
+        nsView.image = StatusItemService.makeIcon()
+    }
 }
 
 struct Sidebar: View {
@@ -572,6 +607,13 @@ func hotkeyLabel(vk: Int, mods: Int) -> String {
 struct HotkeyBox: NSViewRepresentable {
     @Binding var vk: Int
     @Binding var mods: Int
+    /// Кейкап рисуется цветами UiTheme в draw(_:) — подписка перерисовывает его при смене темы.
+    @ObservedObject private var theme = ThemeEnv.shared
+
+    init(vk: Binding<Int>, mods: Binding<Int>) {
+        _vk = vk
+        _mods = mods
+    }
 
     func makeNSView(context: Context) -> HotkeyNsView {
         let v = HotkeyNsView()
@@ -582,6 +624,7 @@ struct HotkeyBox: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: HotkeyNsView, context: Context) {
+        _ = theme.t
         nsView.onSet = { vk, mods in
             self.vk = vk; self.mods = mods
         }
@@ -746,9 +789,38 @@ struct DarkTextField: NSViewRepresentable {
     var placeholder: String = ""
     var onFocused: ((Bool) -> Void)?
     var onSubmit: (() -> Void)?
+    /// Цвета поля задаются в applyTheme — подписка перекрашивает его при смене темы.
+    @ObservedObject private var theme = ThemeEnv.shared
 
-    func makeNSView(context: Context) -> NSTextField {
-        let tf = NSTextField()
+    init(text: Binding<String>, placeholder: String = "", onFocused: ((Bool) -> Void)? = nil,
+         onSubmit: (() -> Void)? = nil) {
+        _text = text
+        self.placeholder = placeholder
+        self.onFocused = onFocused
+        self.onSubmit = onSubmit
+    }
+
+    /// Фокус сообщается уже в момент получения фокуса (клик / Tab), а не по первому
+    /// введённому символу — иначе первую букву в песочнице успевает обработать движок.
+    final class FocusTextField: NSTextField {
+        var onFocused: ((Bool) -> Void)?
+
+        override func becomeFirstResponder() -> Bool {
+            let ok = super.becomeFirstResponder()
+            if ok { onFocused?(true) }
+            return ok
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { onFocused?(false) }
+        }
+    }
+
+    func makeNSView(context: Context) -> FocusTextField {
+        let tf = FocusTextField()
+        let coordinator = context.coordinator
+        tf.onFocused = { [weak coordinator] in coordinator?.parent.onFocused?($0) }
         tf.placeholderString = placeholder
         tf.font = .systemFont(ofSize: 12)
         tf.usesSingleLineMode = true
@@ -759,7 +831,8 @@ struct DarkTextField: NSViewRepresentable {
         return tf
     }
 
-    func updateNSView(_ tf: NSTextField, context: Context) {
+    func updateNSView(_ tf: FocusTextField, context: Context) {
+        _ = theme.t
         context.coordinator.parent = self
         // перезапись только при реальном расхождении: перечитывание модели по
         // os.stateChanged не трогает недописанный текст
@@ -907,9 +980,14 @@ public final class SettingsUiModel: ObservableObject {
         excludedApps = SettingsUiModel.parseExclusions(engine.s.exclusions)
         let exec = engine.lastExternalAppExec
         let name = engine.lastExternalAppName
-        currentAppKey = exec.isEmpty ? name : exec
-        currentAppDisplay = engine.lastExternalAppDisplayName
-        currentAppExcluded = !currentAppKey.isEmpty && engine.isLastExternalAppExcluded()
+        let key = exec.isEmpty ? name : exec
+        let pid = engine.lastExternalAppPid
+        // до первого внешнего окна (pid == 0) движок отдаёт имя своего процесса —
+        // кнопку «+ Добавить …» не показываем
+        let hasExternal = pid > 0 && pid != ProcessInfo.processInfo.processIdentifier && !key.isEmpty
+        currentAppKey = hasExternal ? key : ""
+        currentAppDisplay = hasExternal ? engine.lastExternalAppDisplayName : ""
+        currentAppExcluded = hasExternal && engine.isLastExternalAppExcluded()
         isReloading = false
         // тема могла смениться сбросом к заводским — палитру догоняем без автосохранения
         if UiTheme.shared.mode != themeIndex {

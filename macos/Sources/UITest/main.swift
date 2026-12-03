@@ -87,6 +87,8 @@ let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: winW, height: winH)
 window.titlebarAppearsTransparent = true
 window.titleVisibility = .hidden
 window.backgroundColor = .clear
+// как в живых окнах: системные контролы — по выбранной теме, а не по системной
+window.appearance = NSAppearance(named: UiTheme.shared.isLight ? .aqua : .darkAqua)
 let vc = NSHostingController(rootView: rootView)
 vc.sizingOptions = [] // иначе hosting controller жмёт окно к fitting-минимуму
 window.contentViewController = vc

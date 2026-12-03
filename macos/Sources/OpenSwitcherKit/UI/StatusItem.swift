@@ -8,6 +8,10 @@ import UniformTypeIdentifiers
 ///
 /// Левый клик — toggle `NSPopover` (`StatusPopoverView`, 308 pt, `.transient`,
 /// антидребезг 200 мс по `popoverDidClose`); правый — компактное меню.
+///
+/// Фокус: пассивное закрытие (иконка, Esc, клик мимо) и действия карточки замены
+/// возвращают фокус последней внешней программе (`engine.lastExternalAppPid`);
+/// подавляется возврат только при открытии своих окон/меню.
 public final class StatusItemService: NSObject, NSPopoverDelegate {
     private let engine: Engine
     private var item: NSStatusItem?
@@ -18,7 +22,18 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
     /// уже на mouseDown по статус-кнопке, и без антидребезга mouseUp переоткрыл бы его.
     private var lastPopoverClose: TimeInterval = 0
     private static let reopenDebounce: TimeInterval = 0.2
-    private var closedByAction = false
+    /// Почему закрывается поповер: от этого зависит возврат фокуса.
+    private enum CloseIntent {
+        /// повторный клик по иконке, Esc, клик мимо — фокус возвращается внешней программе
+        case passive
+        /// открывается своё окно/меню (настройки, онбординг, контекстное меню) — фокус не трогаем
+        case ownUi
+        /// действие карточки замены (откат, в словарь) — фокус возвращает страхующая проверка
+        case externalAction
+    }
+    private var closeIntent: CloseIntent = .passive
+    /// Страхующая проверка фокуса после отката / «в словарь».
+    private static let focusGuardDelay: TimeInterval = 0.05
     private var observers: [NSObjectProtocol] = []
     private var buttonWindowObservers: [NSObjectProtocol] = []
     private var popoverWindowObservers: [NSObjectProtocol] = []
@@ -66,13 +81,9 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
         popoverModel = model
         let view = StatusPopoverView(
             model: model,
-            dismiss: { [weak self] in
-                // закрытие действием поповера (настройки, откат, словарь, разрешения):
-                // фокусом дальше управляет само действие
-                self?.closedByAction = true
-                self?.closePopover()
-            },
-            openSettings: { [weak self] in self?.showSettings() }
+            openSettings: { [weak self] in self?.showSettings() },
+            openOnboarding: { [weak self] in self?.openOnboarding() },
+            performExternal: { [weak self] action in self?.performExternalAction(action) }
         )
         let hc = NSHostingController(rootView: view)
         hc.sizingOptions = [.preferredContentSize] // высота поповера — по содержимому
@@ -82,6 +93,7 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
         pop.contentViewController = hc
         pop.delegate = self
         popover = pop
+        syncPopoverAppearance()
 
         // уведомления движка — строго на main
         let nc = NotificationCenter.default
@@ -119,7 +131,8 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
     }
 
     private func showContextMenu(_ sender: NSStatusBarButton) {
-        if popover?.isShown == true { closePopover() }
+        // своё меню: поповер закрываем мгновенно и без возврата фокуса
+        closePopoverNow(intent: .ownUi)
         // стандартный трюк: временно назначаем меню и «кликаем» кнопку
         item?.menu = menu
         sender.performClick(nil)
@@ -139,18 +152,73 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     private func showPopover() {
         guard let pop = popover, let button = item?.button else { return }
-        closedByAction = false
+        closeIntent = .passive
         popoverModel?.refresh()
-        pop.appearance = NSAppearance(named: UiTheme.shared.isLight ? .aqua : .darkAqua)
+        syncPopoverAppearance()
         NSApp.activate(ignoringOtherApps: true)
         pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
         updateProtectedRects()
     }
 
+    /// Пассивное закрытие (повторный клик по иконке): с анимацией, фокус вернёт popoverDidClose.
     private func closePopover() {
         guard let pop = popover, pop.isShown else { return }
+        closeIntent = .passive
         pop.performClose(nil)
+    }
+
+    /// Программное закрытие из действий: синхронно и без анимации, чтобы окно поповера
+    /// и его защищённый прямоугольник исчезли ДО действия (откат, меню, своё окно).
+    private func closePopoverNow(intent: CloseIntent) {
+        guard let pop = popover, pop.isShown else { return }
+        closeIntent = intent
+        let animates = pop.animates
+        pop.animates = false
+        pop.close()
+        pop.animates = animates
+        // popoverDidClose мог прийти синхронно или прийти позже — зачистка идемпотентна
+        popoverClosedCleanup()
+    }
+
+    /// «↩ Вернуть» / «+ В словарь»: мгновенно закрываем поповер, выполняем действие
+    /// и через ~50 мс страхуем возврат фокуса в рабочую программу — даже если
+    /// точка отката устарела и движок сам никого не активировал.
+    private func performExternalAction(_ action: () -> Void) {
+        closePopoverNow(intent: .externalAction)
+        action()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.focusGuardDelay) { [weak self] in
+            guard let self = self, NSApp.isActive, !Self.hasOwnWindow() else { return }
+            self.returnFocusToExternalApp()
+        }
+    }
+
+    /// Видимое собственное окно с заголовком (настройки, онбординг).
+    private static func hasOwnWindow() -> Bool {
+        NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
+    }
+
+    /// Активирует последнюю внешнюю программу; `NSApp.hide` — только если её нет.
+    private func returnFocusToExternalApp() {
+        let pid = engine.lastExternalAppPid
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        if pid > 0 && pid != ownPid {
+            if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+                app.activate(options: .activateIgnoringOtherApps)
+            } else {
+                NSApp.hide(nil) // программа уже завершилась — фоллбэк
+            }
+        } else if pid <= 0 {
+            NSApp.hide(nil)
+        }
+    }
+
+    /// Снять наблюдателей окна поповера и оставить только прямоугольник статус-кнопки.
+    private func popoverClosedCleanup() {
+        let nc = NotificationCenter.default
+        for o in popoverWindowObservers { nc.removeObserver(o) }
+        popoverWindowObservers.removeAll()
+        updateProtectedRects(includePopover: false)
     }
 
     // ------------------------------------------------------------ NSPopoverDelegate
@@ -162,17 +230,16 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     public func popoverDidClose(_ notification: Notification) {
         lastPopoverClose = CACurrentMediaTime()
-        let nc = NotificationCenter.default
-        for o in popoverWindowObservers { nc.removeObserver(o) }
-        popoverWindowObservers.removeAll()
-        updateProtectedRects() // остаётся только прямоугольник статус-кнопки
-        // поповер закрыт повторным кликом по иконке / Esc, а своих окон нет —
-        // возвращаем фокус программе, в которой работал пользователь
-        let byAction = closedByAction
-        closedByAction = false
-        let hasOwnWindow = NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
-        if !byAction && NSApp.isActive && !hasOwnWindow {
-            NSApp.hide(nil)
+        popoverClosedCleanup()
+        let intent = closeIntent
+        closeIntent = .passive
+        guard intent == .passive else { return }
+        // пассивное закрытие: проверяем на следующем тике — клик мимо поповера в окно
+        // другой программы к этому моменту уже снял NSApp.isActive, и фокус не
+        // перепрыгивает обратно (и видимый ConvertPopup не гаснет от NSApp.hide)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, NSApp.isActive, !Self.hasOwnWindow() else { return }
+            self.returnFocusToExternalApp()
         }
     }
 
@@ -180,10 +247,10 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     /// Экранные AppKit-прямоугольники статус-кнопки и открытого поповера: клик по ним
     /// не ломает точку отката последней автозамены.
-    private func updateProtectedRects() {
+    private func updateProtectedRects(includePopover: Bool = true) {
         var rects: [CGRect] = []
         if let w = item?.button?.window { rects.append(w.frame) }
-        if let pop = popover, pop.isShown, let w = pop.contentViewController?.view.window {
+        if includePopover, let pop = popover, pop.isShown, let w = pop.contentViewController?.view.window {
             rects.append(w.frame)
         }
         engine.setProtectedUiRects(rects)
@@ -233,9 +300,16 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
         let paused = engine.s.paused
         item?.button?.image = Self.makeMenuIcon(paused: paused)
         item?.button?.toolTip = "OpenSwitcher — " + (paused ? "на паузе" : "работает")
+        syncPopoverAppearance()
+    }
+
+    /// Оформление поповера — по выбранной теме (а не системной), в т.ч. при её смене.
+    private func syncPopoverAppearance() {
+        popover?.appearance = NSAppearance(named: UiTheme.shared.isLight ? .aqua : .darkAqua)
     }
 
     @objc public func showSettings() {
+        closePopoverNow(intent: .ownUi)
         if let w = settingsWindow {
             w.show()
             return
@@ -248,6 +322,7 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     /// Онбординг-окно: живой статус разрешений, инструкция и диагностика.
     @objc private func openOnboarding() {
+        closePopoverNow(intent: .ownUi)
         OnboardingWindowController.show(engine: engine)
     }
 
@@ -434,10 +509,13 @@ final class StatusPopoverModel: ObservableObject {
         let pid = engine.lastExternalAppPid
         let key = engine.lastExternalAppName
         let ownPid = ProcessInfo.processInfo.processIdentifier
-        appKey = pid == ownPid ? "" : key
-        appDisplay = engine.lastExternalAppDisplayName
-        appExcluded = !appKey.isEmpty && engine.isLastExternalAppExcluded()
-        appIcon = pid > 0 ? NSRunningApplication(processIdentifier: pid)?.icon : nil
+        // до первого внешнего окна (pid == 0) движок отдаёт имя своего процесса —
+        // показываем пустое состояние, а не «openswitcher»
+        let hasExternal = pid > 0 && pid != ownPid && !key.isEmpty
+        appKey = hasExternal ? key : ""
+        appDisplay = hasExternal ? engine.lastExternalAppDisplayName : ""
+        appExcluded = hasExternal && engine.isLastExternalAppExcluded()
+        appIcon = hasExternal ? NSRunningApplication(processIdentifier: pid)?.icon : nil
         let perms = engine.permissionsState()
         needsPermissions = !OnboardingAssessment.evaluate(
             location: AppInstallLocation.current(),
@@ -470,25 +548,34 @@ final class StatusPopoverModel: ObservableObject {
 public struct StatusPopoverView: View {
     @ObservedObject var model: StatusPopoverModel
     @ObservedObject private var theme = ThemeEnv.shared
-    private let dismiss: () -> Void
+    /// Открыть настройки / онбординг: закрытие поповера и фокус — на стороне вызывающего.
     private let openSettings: () -> Void
+    private let openOnboarding: () -> Void
+    /// Действие карточки замены (откат, в словарь): вызывающий закрывает поповер,
+    /// выполняет действие и страхует возврат фокуса.
+    private let performExternal: (() -> Void) -> Void
 
     public static let width: CGFloat = 308
 
     private let ticker = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
 
-    /// Превью/UITest: собственная модель, действия закрытия и настроек — no-op.
+    /// Превью/UITest: собственная модель, открытие окон — no-op, действия карточки
+    /// замены по умолчанию просто выполняются (в превью они не трогают движок).
     public init(engine: Engine, preview: StatusPopoverPreview? = nil,
-                dismiss: @escaping () -> Void = {}, openSettings: @escaping () -> Void = {}) {
+                openSettings: @escaping () -> Void = {}, openOnboarding: @escaping () -> Void = {},
+                performExternal: @escaping (() -> Void) -> Void = { $0() }) {
         _model = ObservedObject(wrappedValue: StatusPopoverModel(engine: engine, preview: preview))
-        self.dismiss = dismiss
         self.openSettings = openSettings
+        self.openOnboarding = openOnboarding
+        self.performExternal = performExternal
     }
 
-    init(model: StatusPopoverModel, dismiss: @escaping () -> Void, openSettings: @escaping () -> Void) {
+    init(model: StatusPopoverModel, openSettings: @escaping () -> Void,
+         openOnboarding: @escaping () -> Void, performExternal: @escaping (() -> Void) -> Void) {
         _model = ObservedObject(wrappedValue: model)
-        self.dismiss = dismiss
         self.openSettings = openSettings
+        self.openOnboarding = openOnboarding
+        self.performExternal = performExternal
     }
 
     private var engine: Engine { model.engine }
@@ -544,7 +631,6 @@ public struct StatusPopoverView: View {
             }
             .help(model.paused ? "Включить автозамену" : "Поставить на паузу")
             GearButton {
-                dismiss()
                 openSettings()
             }
         }
@@ -553,8 +639,7 @@ public struct StatusPopoverView: View {
     // (условно) баннер разрешений
     private func permissionsBanner(_ t: ThemeColors) -> some View {
         Button {
-            dismiss()
-            if !model.isPreview { OnboardingWindowController.show(engine: engine) }
+            if !model.isPreview { openOnboarding() }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -636,8 +721,8 @@ public struct StatusPopoverView: View {
                         HStack(spacing: 6) {
                             if showUndo {
                                 PopoverPill(title: "↩ Вернуть") {
-                                    dismiss()
-                                    if !model.isPreview { engine.undoRecentFromUi() }
+                                    guard !model.isPreview else { return }
+                                    performExternal { engine.undoRecentFromUi() }
                                 }
                             } else if lc.undone {
                                 Text("Возвращено")
@@ -649,8 +734,8 @@ public struct StatusPopoverView: View {
                                     PopoverPill(title: "✓ В словаре", disabled: true) {}
                                 } else {
                                     PopoverPill(title: "+ В словарь") {
-                                        dismiss()
-                                        if !model.isPreview { engine.banRecentWordFromUi() }
+                                        guard !model.isPreview else { return }
+                                        performExternal { engine.banRecentWordFromUi() }
                                     }
                                 }
                             }
