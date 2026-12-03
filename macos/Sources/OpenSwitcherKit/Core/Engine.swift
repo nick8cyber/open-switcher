@@ -3431,6 +3431,30 @@ public final class Engine {
         ioQueue.sync {}
     }
 
+    /// Детерминированно задать последнее внешнее приложение (SelfTest при `installHooks == false`).
+    /// Непустой `proc` — поля `_lastExternal*` с валидным чужим pid (не `getpid()`); пустой — сброс.
+    public func setLastExternalAppForTesting(proc: String, exec: String = "", bundle: String = "") {
+        let p = Engine.normalizeAppKey(proc)
+        let e = Engine.normalizeAppKey(exec)
+        let b = Engine.normalizeAppKey(bundle)
+        stateLock.lock()
+        if p.isEmpty {
+            _lastExternalProc = ""
+            _lastExternalDisplayName = ""
+            _lastExternalExec = ""
+            _lastExternalPid = 0
+            _lastExternalBundle = ""
+        } else {
+            let parent = getppid()
+            _lastExternalProc = p
+            _lastExternalDisplayName = proc.trimmingCharacters(in: .whitespacesAndNewlines)
+            _lastExternalExec = e
+            _lastExternalPid = (parent > 1 && parent != getpid()) ? parent : 1
+            _lastExternalBundle = b
+        }
+        stateLock.unlock()
+    }
+
     // ---- исключения приложений
 
     private static func normalizeAppKey(_ s: String) -> String {

@@ -205,7 +205,32 @@ namespace OpenSwitcher
                 new Case("jr", false, true, "2-букв 'ок' (паритет Mac/Win)", "ок"),
                 // 7) accepted.txt не обходит IsDomainOrFileName и TargetShapeOk
                 new Case("main.py", false, false, "accepted: домен/файл всё равно защищён", null, 0x20, false, true),
-                new Case("уебу",    true,  false, "accepted: мусорная цель 'et,e' (TargetShapeOk)", null, 0x20, false, true)
+                new Case("уебу",    true,  false, "accepted: мусорная цель 'et,e' (TargetShapeOk)", null, 0x20, false, true),
+                // v1.4.0 §24.1 / §19 п.36: ALL_CAPS-аббревиатуры (Shift, без CapsLock) и их строчные формы не трогаем
+                new Case("LTV",    false, false, "P0-A: акроним LTV (не «ДЕМ»)"),
+                new Case("ltv",    false, false, "P0-A: строчный ltv в ядре EN"),
+                new Case("KYB",    false, false, "P0-A: акроним KYB (не «ЛНИ»)"),
+                new Case("kyb",    false, false, "P0-A: строчный kyb в ядре EN"),
+                new Case("TLS",    false, false, "P0-A: акроним TLS"),
+                new Case("tls",    false, false, "P0-A: строчный tls в ядре EN"),
+                new Case("CRM",    false, false, "P0-A: акроним CRM"),
+                new Case("crm",    false, false, "P0-A: строчный crm в ядре EN"),
+                new Case("BCN",    false, false, "P0-A: акроним BCN (вне белого списка RU)"),
+                new Case("ARR",    false, false, "P0-A: акроним ARR"),
+                new Case("KPI",    false, false, "P0-A: акроним KPI"),
+                new Case("MVP",    false, false, "P0-A: акроним MVP"),
+                new Case("MCP",    false, false, "P0-A: акроним MCP"),
+                new Case("GPT",    false, false, "P0-A: акроним GPT"),
+                new Case("LLM",    false, false, "P0-A: акроним LLM"),
+                new Case("CTR",    false, false, "P0-A: акроним CTR"),
+                new Case("EBITDA", false, false, "P0-A: акроним EBITDA (6 букв, ядро EN)"),
+                new Case("API",    false, false, "P0-A: акроним API"),
+                new Case("SQL",    false, false, "P0-A: акроним SQL"),
+                // закрытый белый список RU Shift-капса: конвертируются
+                new Case("XNJ",    false, true,  "P0-A: белый список RU Shift-капса", "ЧТО"),
+                new Case("YTN",    false, true,  "P0-A: белый список ('y' не гласная гейта)", "НЕТ"),
+                new Case("RFR",    false, true,  "P0-A: белый список RU Shift-капса", "КАК"),
+                new Case("NFR",    false, true,  "P0-A: белый список RU Shift-капса", "ТАК")
             };
 
             var sb = new StringBuilder();
@@ -456,6 +481,10 @@ namespace OpenSwitcher
                     pass ? "PASS" : "FAIL", r[0] ?? "-", r[1] ?? "-", got ? "ok" : "reject", pass ? "" : "!!", r[3]));
             }
 
+            // v1.4.0 §24.1 / §24.4 / §24.6 п.1: словари P0-A и изолированный UI API Engine
+            fails += RunP0aDictChecks(sb);
+            fails += RunUiApiChecks(sb);
+
             sb.AppendLine(fails == 0 ? "ALL TESTS PASSED" : fails + " TEST(S) FAILED");
             try
             {
@@ -467,6 +496,187 @@ namespace OpenSwitcher
             // гейт build.cmd видел exit 2 без единой строки диагностики
             try { Console.Write(sb.ToString()); } catch (Exception) { }
             return fails == 0 ? 0 : 1;
+        }
+
+        private static int Report(StringBuilder sb, string tag, List<KeyValuePair<string, bool>> checks)
+        {
+            int failed = 0;
+            foreach (KeyValuePair<string, bool> kv in checks)
+            {
+                if (!kv.Value) failed++;
+                sb.AppendLine(string.Format("{0}: [{1}] {2}{3}", kv.Value ? "PASS" : "FAIL", tag, kv.Key, kv.Value ? "" : " !!"));
+            }
+            return failed;
+        }
+
+        private static void Check(List<KeyValuePair<string, bool>> checks, string name, bool ok)
+        {
+            checks.Add(new KeyValuePair<string, bool>(name, ok));
+        }
+
+        private static bool SameList(List<string> got, params string[] want)
+        {
+            if (got == null || got.Count != want.Length) return false;
+            for (int k = 0; k < want.Length; k++)
+                if (got[k] != want[k]) return false;
+            return true;
+        }
+
+        /// <summary>§24.1 / §19 п.36: 40 акронимов в ядре EN, 'дем'/'лни' удалены, белый список RU Shift-капса.</summary>
+        private static int RunP0aDictChecks(StringBuilder sb)
+        {
+            string[] acronyms40 =
+            {
+                "saas", "paas", "iaas", "b2b", "b2c", "ltv", "cac", "mrr", "arr", "nps",
+                "ctr", "cpc", "cpm", "cpa", "cpl", "roi", "kpi", "okr", "sla", "nda",
+                "kyc", "kyb", "aml", "gmv", "arpu", "ebitda", "mvp", "crm", "erp", "cms",
+                "cdn", "dns", "vpn", "tls", "tcp", "udp", "llm", "gpt", "mcp", "rag"
+            };
+            var distinct = new HashSet<string>(acronyms40);
+            var missing = new List<string>();
+            foreach (string a in acronyms40)
+                if (!WordDict.HasCore(a, 1)) missing.Add(a);
+            HashSet<string> allowed = Engine.RuShiftCapsAllowed;
+
+            var checks = new List<KeyValuePair<string, bool>>();
+            Check(checks, "P0-A: все 40 акронимов в ядре EN (HasCore)" +
+                  (missing.Count == 0 ? "" : " нет: " + string.Join(",", missing.ToArray())),
+                  acronyms40.Length == 40 && distinct.Count == 40 && missing.Count == 0);
+            Check(checks, "P0-A: 'дем' удалён из RU (V3Removed)", !WordDict.HasCore("дем", 0) && !WordDict.Has("дем", 0));
+            Check(checks, "P0-A: 'лни' удалён из RU (V3Removed)", !WordDict.HasCore("лни", 0) && !WordDict.Has("лни", 0));
+            Check(checks, "P0-A: белый список RU Shift-капса — 29 слов", allowed.Count == 29);
+            Check(checks, "P0-A: белый список содержит что/нет/как/так",
+                  allowed.Contains("что") && allowed.Contains("нет") && allowed.Contains("как") && allowed.Contains("так"));
+            Check(checks, "P0-A: белый список без 'дем'/'лни'", !allowed.Contains("дем") && !allowed.Contains("лни"));
+            Check(checks, "P0-A: 'LTV'/'KYB'/'TLS'/'CRM' — ALL_CAPS-акронимы",
+                  Engine.IsAllCapsAcronym(BuildKeys("LTV", false)) && Engine.IsAllCapsAcronym(BuildKeys("KYB", false))
+                  && Engine.IsAllCapsAcronym(BuildKeys("TLS", false)) && Engine.IsAllCapsAcronym(BuildKeys("CRM", false)));
+            Check(checks, "P0-A: 'YTN'/'XNJ' — ALL_CAPS-гейт ('y' не гласная)",
+                  Engine.IsAllCapsAcronym(BuildKeys("YTN", false)) && Engine.IsAllCapsAcronym(BuildKeys("XNJ", false)));
+            return Report(sb, "p0a", checks);
+        }
+
+        /// <summary>§24.4 / §24.6 п.1: изолированный UI API Engine во временном каталоге
+        /// (OverrideDir → Engine(s, false, false) → API → FlushDeferred → файлы → Dispose → очистка).</summary>
+        private static int RunUiApiChecks(StringBuilder sb)
+        {
+            var checks = new List<KeyValuePair<string, bool>>();
+            string tmpDir = Path.Combine(Path.GetTempPath(), "os_selftest_ui_" + Guid.NewGuid().ToString("N"));
+            Engine engine = null;
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                SettingsStore.OverrideDir = tmpDir;
+                string learnedFile = Path.Combine(tmpDir, "learned.txt");
+                string acceptedFile = Path.Combine(tmpDir, "accepted.txt");
+                string iniFile = Path.Combine(tmpDir, "settings.ini");
+
+                var st = new Settings();
+                st.Exclusions = "bitwarden.exe";
+                engine = new Engine(st, false, false);
+
+                // (a) личный стоп-словарь
+                bool emptyStart = engine.GetRejectedWords().Count == 0;
+                engine.AddRejectedWord("  LTV ");
+                engine.AddRejectedWord("kyb");
+                engine.AddRejectedWord("   ");
+                List<string> afterAdd = engine.GetRejectedWords();
+                engine.FlushDeferred();
+                List<string> learnedAfterAdd = ReadLines(learnedFile);
+                bool acceptedWritten = File.Exists(acceptedFile);
+                engine.RemoveRejectedWord(" LTV");
+                List<string> afterRemove = engine.GetRejectedWords();
+                engine.FlushDeferred();
+                List<string> learnedAfterRemove = ReadLines(learnedFile);
+                Check(checks, "ui-api (a): стоп-лист Add/Get (trim+lowercase, пустое игнорируется)",
+                      emptyStart && SameList(afterAdd, "kyb", "ltv"));
+                Check(checks, "ui-api (a): learned.txt + accepted.txt записаны во временный каталог",
+                      SameList(learnedAfterAdd, "kyb", "ltv") && acceptedWritten);
+                Check(checks, "ui-api (a): RemoveRejectedWord + перезапись learned.txt",
+                      SameList(afterRemove, "kyb") && SameList(learnedAfterRemove, "kyb"));
+
+                // (b) тумблер исключения текущего (последнего внешнего) приложения
+                engine.SetLastExternalAppForTesting("WindowsTerminal.exe");
+                Check(checks, "ui-api (b): SetLastExternalAppForTesting задаёт LastExternalAppName",
+                      engine.LastExternalAppName == "WindowsTerminal.exe" && !engine.IsLastExternalAppExcluded());
+                bool offNow = engine.ToggleLastExternalAppExclusion();
+                engine.FlushDeferred();
+                List<string> iniAfterOff = ReadLines(iniFile);
+                Check(checks, "ui-api (b): Toggle выключает автозамену и сохраняет settings.ini",
+                      offNow && engine.IsAppExcluded("windowsterminal.exe") && engine.IsLastExternalAppExcluded()
+                      && iniAfterOff.Contains("Exclusions=bitwarden.exe,windowsterminal.exe"));
+                bool onNow = engine.ToggleLastExternalAppExclusion();
+                engine.FlushDeferred();
+                List<string> iniAfterOn = ReadLines(iniFile);
+                Check(checks, "ui-api (b): повторный Toggle включает обратно (settings.ini без процесса)",
+                      !onNow && !engine.IsAppExcluded("windowsterminal.exe") && engine.IsAppExcluded("bitwarden.exe")
+                      && !engine.IsLastExternalAppExcluded() && iniAfterOn.Contains("Exclusions=bitwarden.exe"));
+                engine.SetAppExcluded(" Telegram.EXE ", true);
+                bool tgOn = engine.IsAppExcluded("telegram.exe");
+                engine.SetAppExcluded("telegram.exe", false);
+                Check(checks, "ui-api (b): SetAppExcluded / IsAppExcluded (нормализация имени)",
+                      tgOn && !engine.IsAppExcluded("telegram.exe") && engine.S.Exclusions == "bitwarden.exe");
+                bool offAgain = engine.ToggleLastExternalAppExclusion();
+                engine.SetLastExternalAppForTesting("");
+                Check(checks, "ui-api (b): пустое имя сбрасывает внешнее приложение, Toggle — без изменений",
+                      offAgain && engine.LastExternalAppName == "" && !engine.ToggleLastExternalAppExclusion()
+                      && engine.S.Exclusions == "bitwarden.exe,windowsterminal.exe");
+
+                // (c) сброс к заводским настройкам (Exclusions и learned.txt сохраняются)
+                engine.S.ThemeMode = 2;
+                engine.S.ShowPopup = false;
+                engine.S.DevLog = true;
+                engine.S.MinWordLen = 5;
+                engine.S.DoubleShiftSwitch = false;
+                engine.S.StartWithWindows = true;
+                engine.ResetSettingsToDefaults();
+                engine.FlushDeferred();
+                var def = new Settings();
+                Settings res = engine.S;
+                List<string> ini = ReadLines(iniFile);
+                Check(checks, "ui-api (c): ResetSettingsToDefaults — тумблеры/тема/длина по умолчанию",
+                      res.ThemeMode == def.ThemeMode && res.ShowPopup == def.ShowPopup && res.DevLog == def.DevLog
+                      && res.MinWordLen == def.MinWordLen && res.DoubleShiftSwitch == def.DoubleShiftSwitch
+                      && res.StartWithWindows == def.StartWithWindows && res.DefaultsV == def.DefaultsV);
+                Check(checks, "ui-api (c): Exclusions и стоп-лист сохранены",
+                      res.Exclusions == "bitwarden.exe,windowsterminal.exe" && SameList(engine.GetRejectedWords(), "kyb")
+                      && SameList(ReadLines(learnedFile), "kyb"));
+                Check(checks, "ui-api (c): сброс сохранён в settings.ini временного каталога",
+                      ini.Contains("ThemeMode=" + def.ThemeMode) && ini.Contains("ShowPopup=1") && ini.Contains("DevLog=0")
+                      && ini.Contains("MinWordLen=" + def.MinWordLen)
+                      && ini.Contains("Exclusions=bitwarden.exe,windowsterminal.exe"));
+
+                engine.Dispose();
+                engine = null;
+            }
+            catch (Exception ex)
+            {
+                Check(checks, "ui-api: исключение " + ex.GetType().Name + ": " + ex.Message, false);
+            }
+            finally
+            {
+                if (engine != null)
+                {
+                    try { engine.Dispose(); } catch (Exception) { }
+                }
+                SettingsStore.OverrideDir = null;
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch (Exception) { }
+            }
+            Check(checks, "ui-api: OverrideDir = null и временный каталог удалён",
+                  SettingsStore.OverrideDir == null && !Directory.Exists(tmpDir));
+            return Report(sb, "ui-api", checks);
+        }
+
+        private static List<string> ReadLines(string path)
+        {
+            var list = new List<string>();
+            try
+            {
+                if (File.Exists(path))
+                    foreach (string line in File.ReadAllLines(path)) list.Add(line);
+            }
+            catch (Exception) { }
+            return list;
         }
 
         /// <summary>Клавиши строки в раскладке ввода; Shift — у заглавных и Shift-знаков (:&lt;&gt;"{}~).</summary>

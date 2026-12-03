@@ -116,6 +116,31 @@ public enum SelfTest {
             // 7) accepted.txt не обходит isDomainOrFileName и targetShapeOk
             Case("main.py", ru: false, false, "accepted: домен/файл всё равно защищён", accepted: true),
             Case("уебу",    ru: true,  false, "accepted: мусорная цель 'et,e' (targetShapeOk)", accepted: true),
+            // v1.4.0 §24.1 / §19 п.36: ALL_CAPS-аббревиатуры (Shift, без CapsLock) и их строчные формы не трогаем
+            Case("LTV",    ru: false, false, "P0-A: акроним LTV (не «ДЕМ»)"),
+            Case("ltv",    ru: false, false, "P0-A: строчный ltv в ядре EN"),
+            Case("KYB",    ru: false, false, "P0-A: акроним KYB (не «ЛНИ»)"),
+            Case("kyb",    ru: false, false, "P0-A: строчный kyb в ядре EN"),
+            Case("TLS",    ru: false, false, "P0-A: акроним TLS"),
+            Case("tls",    ru: false, false, "P0-A: строчный tls в ядре EN"),
+            Case("CRM",    ru: false, false, "P0-A: акроним CRM"),
+            Case("crm",    ru: false, false, "P0-A: строчный crm в ядре EN"),
+            Case("BCN",    ru: false, false, "P0-A: акроним BCN (вне белого списка RU)"),
+            Case("ARR",    ru: false, false, "P0-A: акроним ARR"),
+            Case("KPI",    ru: false, false, "P0-A: акроним KPI"),
+            Case("MVP",    ru: false, false, "P0-A: акроним MVP"),
+            Case("MCP",    ru: false, false, "P0-A: акроним MCP"),
+            Case("GPT",    ru: false, false, "P0-A: акроним GPT"),
+            Case("LLM",    ru: false, false, "P0-A: акроним LLM"),
+            Case("CTR",    ru: false, false, "P0-A: акроним CTR"),
+            Case("EBITDA", ru: false, false, "P0-A: акроним EBITDA (6 букв, ядро EN)"),
+            Case("API",    ru: false, false, "P0-A: акроним API"),
+            Case("SQL",    ru: false, false, "P0-A: акроним SQL"),
+            // закрытый белый список RU Shift-капса: конвертируются
+            Case("XNJ",    ru: false, true,  "P0-A: белый список RU Shift-капса", expect: "ЧТО"),
+            Case("YTN",    ru: false, true,  "P0-A: белый список ('y' не гласная гейта)", expect: "НЕТ"),
+            Case("RFR",    ru: false, true,  "P0-A: белый список RU Shift-капса", expect: "КАК"),
+            Case("NFR",    ru: false, true,  "P0-A: белый список RU Shift-капса", expect: "ТАК"),
         ]
 
         var sb = ""
@@ -419,6 +444,143 @@ public enum SelfTest {
         for (name, got) in onboardingChecks {
             if !got { fails += 1 }
             sb += "\(got ? "PASS" : "FAIL"): [p1] \(name)\(got ? "" : " !!")\n"
+        }
+
+        // ---- v1.4.0 §24.1 / §19 п.36: словари P0-A и закрытый белый список RU Shift-капса
+        let acronyms40 = ["saas", "paas", "iaas", "b2b", "b2c", "ltv", "cac", "mrr", "arr", "nps",
+                          "ctr", "cpc", "cpm", "cpa", "cpl", "roi", "kpi", "okr", "sla", "nda",
+                          "kyc", "kyb", "aml", "gmv", "arpu", "ebitda", "mvp", "crm", "erp", "cms",
+                          "cdn", "dns", "vpn", "tls", "tcp", "udp", "llm", "gpt", "mcp", "rag"]
+        let missingAcr = acronyms40.filter { !WordDict.hasCore($0, 1) }
+        let allowed = Engine.ruShiftCapsAllowed
+        let p0aChecks: [(String, Bool)] = [
+            ("P0-A: все 40 акронимов в ядре EN (hasCore)" + (missingAcr.isEmpty ? "" : " нет: \(missingAcr.joined(separator: ","))"),
+             acronyms40.count == 40 && Set(acronyms40).count == 40 && missingAcr.isEmpty),
+            ("P0-A: 'дем' удалён из RU (v3Removed)", !WordDict.hasCore("дем", 0) && !WordDict.has("дем", 0)),
+            ("P0-A: 'лни' удалён из RU (v3Removed)", !WordDict.hasCore("лни", 0) && !WordDict.has("лни", 0)),
+            ("P0-A: белый список RU Shift-капса — 29 слов", allowed.count == 29),
+            ("P0-A: белый список содержит что/нет/как/так", ["что", "нет", "как", "так"].allSatisfy { allowed.contains($0) }),
+            ("P0-A: белый список без 'дем'/'лни'", !allowed.contains("дем") && !allowed.contains("лни")),
+            ("P0-A: 'LTV'/'KYB'/'TLS'/'CRM' — ALL_CAPS-акронимы",
+             ["LTV", "KYB", "TLS", "CRM"].allSatisfy { Engine.isAllCapsAcronym(buildKeys($0, isRu: false)) }),
+            ("P0-A: 'YTN'/'XNJ' — ALL_CAPS-гейт ('y' не гласная)",
+             Engine.isAllCapsAcronym(buildKeys("YTN", isRu: false)) && Engine.isAllCapsAcronym(buildKeys("XNJ", isRu: false))),
+        ]
+        for (name, got) in p0aChecks {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [p0a] \(name)\(got ? "" : " !!")\n"
+        }
+
+        // ---- v1.4.0 §24.4 / §24.6 п.1: изолированный UI API Engine во временном каталоге
+        // (overrideDir → Engine(installHooks: false, manageAutostart: false) → API → flush → файлы → очистка)
+        var uiChecks: [(String, Bool)] = []
+        var tmpl = Array((NSTemporaryDirectory() + "os_selftest_ui_XXXXXX").utf8CString)
+        let uiTmpDir: String? = tmpl.withUnsafeMutableBufferPointer { buf -> String? in
+            guard let base = buf.baseAddress, let p = mkdtemp(base) else { return nil }
+            return String(cString: p)
+        }
+        if let tmpDir = uiTmpDir {
+            SettingsStore.overrideDir = tmpDir
+            defer {
+                SettingsStore.overrideDir = nil
+                try? FileManager.default.removeItem(atPath: tmpDir)
+            }
+            func readFile(_ name: String) -> String {
+                (try? String(contentsOfFile: tmpDir + "/" + name, encoding: .utf8)) ?? "<нет файла>"
+            }
+            func iniLines() -> [String] { readFile("settings.ini").components(separatedBy: "\n") }
+
+            let st = Settings()
+            st.exclusions = "bitwarden"
+            let engine = Engine(st, installHooks: false, manageAutostart: false)
+
+            // (a) личный стоп-словарь
+            let emptyStart = engine.getRejectedWords().isEmpty
+            engine.addRejectedWord("  LTV ")
+            engine.addRejectedWord("kyb")
+            engine.addRejectedWord("   ")
+            let afterAdd = engine.getRejectedWords()
+            engine.flushIoForTesting()
+            let learnedAfterAdd = readFile("learned.txt")
+            let acceptedWritten = FileManager.default.fileExists(atPath: tmpDir + "/accepted.txt")
+            engine.removeRejectedWord(" LTV")
+            let afterRemove = engine.getRejectedWords()
+            engine.flushIoForTesting()
+            let learnedAfterRemove = readFile("learned.txt")
+            uiChecks.append(("ui-api (a): стоп-лист add/get (trim+lowercase, пустое игнорируется)",
+                             emptyStart && afterAdd == ["kyb", "ltv"]))
+            uiChecks.append(("ui-api (a): learned.txt + accepted.txt записаны во временный каталог",
+                             learnedAfterAdd == "kyb\nltv\n" && acceptedWritten))
+            uiChecks.append(("ui-api (a): removeRejectedWord + перезапись learned.txt",
+                             afterRemove == ["kyb"] && learnedAfterRemove == "kyb\n"))
+
+            // (b) тумблер исключения текущего (последнего внешнего) приложения
+            engine.setLastExternalAppForTesting(proc: "Терминал", exec: "terminal", bundle: "com.apple.Terminal")
+            let extPid = engine.lastExternalAppPid
+            uiChecks.append(("ui-api (b): setLastExternalAppForTesting задаёт proc/exec/bundle и чужой pid",
+                             engine.lastExternalAppName == "терминал" && engine.lastExternalAppExec == "terminal"
+                                 && engine.lastExternalAppBundleId == "com.apple.terminal"
+                                 && extPid > 0 && extPid != getpid()
+                                 && !engine.isLastExternalAppExcluded()))
+            let offNow = engine.toggleLastExternalAppExclusion()
+            uiChecks.append(("ui-api (b): toggle выключает — добавлен exec 'terminal'",
+                             offNow && engine.isAppExcluded("terminal") && !engine.isAppExcluded("терминал")
+                                 && engine.isLastExternalAppExcluded()))
+            engine.setAppExcluded("Терминал", excluded: true)
+            engine.setAppExcluded("com.apple.Terminal", excluded: true)
+            let allThree = engine.isAppExcluded("терминал") && engine.isAppExcluded("terminal")
+                && engine.isAppExcluded("com.apple.terminal")
+            let onNow = engine.toggleLastExternalAppExclusion()
+            let iniAfterOn = iniLines()
+            uiChecks.append(("ui-api (b): setAppExcluded + toggle включает — сняты все ключи proc/exec/bundle",
+                             allThree && !onNow && !engine.isAppExcluded("терминал") && !engine.isAppExcluded("terminal")
+                                 && !engine.isAppExcluded("com.apple.terminal") && engine.isAppExcluded("bitwarden")
+                                 && !engine.isLastExternalAppExcluded()))
+            uiChecks.append(("ui-api (b): settings.ini во временном каталоге (Exclusions=bitwarden)",
+                             iniAfterOn.contains("Exclusions=bitwarden")))
+            let offAgain = engine.toggleLastExternalAppExclusion()
+            uiChecks.append(("ui-api (b): повторное выключение сохранено в settings.ini",
+                             offAgain && iniLines().contains("Exclusions=bitwarden, terminal")))
+            engine.setLastExternalAppForTesting(proc: "")
+            uiChecks.append(("ui-api (b): пустой proc сбрасывает внешнее приложение, toggle — без изменений",
+                             engine.lastExternalAppPid == 0 && engine.lastExternalAppExec.isEmpty
+                                 && engine.lastExternalAppBundleId.isEmpty
+                                 && !engine.toggleLastExternalAppExclusion()
+                                 && engine.s.exclusions == "bitwarden, terminal"))
+
+            // (c) сброс к заводским настройкам (exclusions и learned.txt сохраняются)
+            let custom = engine.s.clone()
+            custom.themeMode = 2
+            custom.showPopup = false
+            custom.devLog = true
+            custom.optionFlip = false
+            custom.minWordLen = 5
+            custom.startWithSystem = true
+            engine.apply(custom)
+            engine.resetSettingsToDefaults()
+            engine.flushIoForTesting()
+            let d = Settings()
+            let r = engine.s
+            let ini = iniLines()
+            uiChecks.append(("ui-api (c): resetSettingsToDefaults — тумблеры/тема/чувствительность по умолчанию",
+                             r.themeMode == d.themeMode && r.showPopup == d.showPopup && r.devLog == d.devLog
+                                 && r.optionFlip == d.optionFlip && r.minWordLen == d.minWordLen
+                                 && r.startWithSystem == d.startWithSystem && r.defaultsV == d.defaultsV))
+            uiChecks.append(("ui-api (c): exclusions и стоп-лист сохранены",
+                             r.exclusions == "bitwarden, terminal" && engine.getRejectedWords() == ["kyb"]
+                                 && readFile("learned.txt") == "kyb\n"))
+            uiChecks.append(("ui-api (c): сброс сохранён в settings.ini временного каталога",
+                             ini.contains("ThemeMode=\(d.themeMode)") && ini.contains("ShowPopup=1")
+                                 && ini.contains("DevLog=0") && ini.contains("MinWordLen=\(d.minWordLen)")
+                                 && ini.contains("Exclusions=bitwarden, terminal")))
+        } else {
+            uiChecks.append(("ui-api: mkdtemp временного каталога", false))
+        }
+        let uiCleanOk = SettingsStore.overrideDir == nil && !(uiTmpDir.map { FileManager.default.fileExists(atPath: $0) } ?? true)
+        uiChecks.append(("ui-api: overrideDir = nil и временный каталог удалён", uiCleanOk))
+        for (name, got) in uiChecks {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [ui-api] \(name)\(got ? "" : " !!")\n"
         }
 
         sb += fails == 0 ? "ALL TESTS PASSED\n" : "\(fails) TEST(S) FAILED\n"
