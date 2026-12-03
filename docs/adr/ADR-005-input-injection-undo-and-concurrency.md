@@ -112,7 +112,8 @@
 
 1. **Защита `ALL_CAPS`-аббревиатур (P0-A, §24.1):** исключение для русского `Shift`-набора
    сужено от 55-тысячного словаря к закрытому белому списку `ruShiftCapsAllowed` из 29 явных слов,
-   в проверку EN-гласных добавлена `'y'`, `"дем"`/`"лни"` удалены через `v3Removed`, а в ядро EN добавлены
+   проверка EN-гласных остаётся строго `"aeiou"` (без `'y'`, так как на ЙЦУКЕН `Y` = `Н` и `YTN`
+   конвертируется в `НЕТ`), `"дем"`/`"лни"` удалены через `v3Removed`, а в ядро EN добавлены
    40 бизнес/тех-акронимов (`saas`, `ltv`, `kyb`, `tls`, `llm`, `mcp` и др.). При `CapsLock == true`
    русский капс по-прежнему не ограничивается.
 2. **Реальный откат по `Cmd+Z` / `Ctrl+Z` (P0-B, §24.2):** мгновенный системный Undo
@@ -138,10 +139,11 @@
      снятие всех ключей `proc`/`exec`/`bundle` на macOS), `switchLayoutExplicit` / `GetExternalLayoutLang`
      (с повторной нотификацией после ~80 мс) и безопасный `resetSettingsToDefaults` (без удаления словаря и исключений).
    - Для кнопок поповера (`↩ Вернуть`, `+ В словарь`) клики по иконке трея / телу поповера
-     (`protectedUiRects` под `stateLock` с обновлением до показа поповера и по `didMove`/`didResize`,
-     `TrayPopupHandle` / `Shell_TrayWnd` / `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland`
-     на Windows), фокус поповера, **обратный возврат фокуса** в `undoApp` / `_undoHwnd`, сохранение
-     `AXObserver` при переходе в свой UI с проверкой хэшей окна/элемента, логическое `&&` в
+     (`protectedUiRects` под `stateLock` с обновлением при `initItem()`, по `didMove`/`didResize`, сразу после
+     `popover.show`/`popoverDidShow` и при `popoverDidClose`, `TrayPopupHandle` / `Shell_TrayWnd` /
+     `NotifyIconOverflowWindow` / `TopLevelWindowForOverflowXamlIsland` на Windows), фокус поповера,
+     **обратный возврат фокуса** в `undoApp` / `_undoHwnd`, сохранение `AXObserver` при переходе в свой UI с
+     проверкой хэшей окна/элемента (снимаемых на `main` через `DispatchQueue.main.async`), логическое `&&` в
      `requestSessionReset(preserveUndo:)` и дренаж `consumeSessionReset()` в `performOnTapThread`
      не разрушают точку отката и не перезаписывают `_lastExternal*`. Обновление `_lastConversion` и
      `undone = true` на macOS выполняется в `injectorQueue` строго после прохождения экран-гейта.
