@@ -231,7 +231,7 @@ v1.4.0: мгновенный `Cmd+Z`/`Ctrl+Z` (< 8 с, `keysSinceUndoPoint == 0`
 function try_convert(word_keys, sep_vk, sep_shift, manual):
   1. paused                          → skip            # manual тоже
   2. len(word_keys) < 2              → skip            # одиночные буквы — §7
-  3. lock_after_manual_switch и autoLocked и не manual → skip
+  3. lock_after_manual_switch и autoLocked и не manual → skip (сессионный лок ManualSession на все слова сессии, §6.3, §25)
   4. приложение в исключениях → skip                   # точное имя
   5. установленных раскладок < 2 → skip
   6. cur = render(word, currentLayout); язык неизвестен → skip
@@ -430,23 +430,16 @@ SpaceDedupMs назад. Любая другая клавиша (буква, ц�
 ### 6.2. Кулдаун
 5 с после Break-отката — авто-конвертации отключены.
 
-### 6.3. Лок после ручного выбора языка
-Опционально (по умолчанию ВЫКЛ — у юзера тапы рефлекторные). Если включён:
-после тапа/комбо/ручной правки автодетект молчит **до паузы в наборе ≥3 с**
-(паритет C# SessionPauseMs; бой 18:24 01.11: юзер тапнул раскладку ради
-'bb', через 36 с набрал 'ye ghjdthzq' как русский — бессрочный лок молчал
-всё это время; замысел 8cf7674 — прикрыть СРАЗУ предстоящий ввод, не весь
-сеанс в поле) **и не дольше 10 с жёстким потолком** (mac-надбавка: тап
-может терять события). Смена окна/поля снимает лок, как и раньше.
-Умный `autoLocked` (v1.3.1, macOS = Windows): первое слово после ручного
-переключения защищено на 100%; `autoLockedWordsTyped` растёт на ЛЮБОМ
-разделителе конца слова без конвертации (не только на пробеле); со второго
-слова лок снимается при `word.count >= 3`, цели из ядра словаря
-(`hasCore(bestCore, best.lang)`) и набранном вне словарей (`!curInAnyDict` при
-правдоподобной поверхности `isPlausibleEnSurface`). Условие
-`!possibleWord(curCore)` из 1.3.0 удалено — оно было ложным на 'ghbdtn', 'tckb'.
-Дефолт `LockAutoAfterManualSwitch = 0` на обеих платформах (macOS: миграция
-`defaultsV 13` сбрасывает принудительно включённый в v11 флаг).
+### 6.3. Сессионный лок после ручного выбора языка (`ManualSession`, v1.4.1)
+По умолчанию **ВКЛ** (`LockAutoAfterManualSwitch = 1`; миграция `defaultsV = 14` на macOS, `DefaultsV = 11` на Windows; §25).
+Когда пользователь сам выбирает раскладку (`Левый/Правый Shift`, хоткей РУС/ENG, `DoubleShift`, системное переключение или выбор в поповере/трее) или вручную корректирует/откатывает слово, взводится сессионный замок **`ManualSession`** (`lockAutoSwitch()` на macOS / `ArmManualLock()` на Windows):
+- **`lastInputAt = now` / `_lastInputTick = Environment.TickCount` обязательно обновляются прямо при взведении** (устраняет гонку v1.3.x–v1.4.0, когда после паузы первая же буква сбрасывала лок из-за устаревших часов ввода).
+- Пока `autoLocked == true` (и `!manual`), автопереключатель **молчит на всех словах сессии** (1-е, 2-е, 3-е… — счётчик слов `autoLockedWordsTyped`, эвристика пробития `unambiguousForgotSwitch` и 10-секундный потолок от `autoLockedAt` полностью удалены). Ручные действия (`Option`-тап и хоткеи) работают всегда.
+- Скользящий таймер простоя: **`40.0 с`** (`manualSessionIdleSec = 40.0` / `SessionPauseMs = 40000`) от последнего реального не-модификаторного `keyDown` (исключая диагностическую метку `F8`).
+- Две фазы сессии (`autoLockedHasTyped`):
+  - **`Armed` (`!autoLockedHasTyped`, окно пред-ввода `< 5.0 с` / `< 5000 мс`):** клики мышью и переключение окна/поля **сохраняют** лок (сценарий «сначала нажал Shift → затем кликнул в поле и начал печатать»). По истечении `>= 5.0 с` без единого символа внешний клик или смена окна снимают лок.
+  - **`Typing` (`autoLockedHasTyped = true` с первого текстового символа/пробела/`Backspace`/`Shift+Enter`):** лок держится на всём протяжении ввода и снимается до истечения 40 с при: (а) отправке по голому `Enter` (`!shift && !cmdMods` — на macOS через 80 мс по AX-проверке `PasswordGuard.focusedFieldInfo()`: пустой текст или однострочное поле `AXTextField`/`AXSearchField`/`AXComboBox` или `nil` → снять, непустое многострочное `AXTextArea`/`AXWebArea` → сохранить; на Windows голый `Enter` снимает, `Shift+Enter` сохраняет); (б) внешнем клике мышью (`!inOwnUi` / `!IsOwnOrTrayHwnd`) или уходе в другое внешнее окно/поле (`AXFocusedUIElementChanged` при `> 0.25 с`); (в) выключении настройки в `apply`/`Apply`.
+- Посещение собственного UI OpenSwitcher (`fgIsOwnApp` / `IsOwnOrTrayHwnd`) и возврат в то же внешнее окно **не сбрасывают** `autoLocked` (в обеих фазах). Стрелки редактирования внутри того же поля лок не сбрасывают. Подробный контракт и матрица тестов — в §25.
 
 ### 6.3а. Кулдаун 0.45 с после ручного переключения (всегда, не опция)
 v1.3.1: окно сокращено с 1.5–2 с до **0.45 с** (macOS `noFlipUntil = now + 0.45`,
@@ -969,17 +962,12 @@ fallback), показывает честный статус «Нужен пер�
 
 `FixOnEnter=1, AutoConvertOnWordEnd=1, DoubleShiftSwitch=1(эфф. нет при
 тап-режиме), ShowPopup=1, RestoreClipboard=1, StartWithWindows=0,
-Paused=0, Sensitivity=1.0, MinWordLen=3, LockAutoAfterManualSwitch=0, InputMode=0
+Paused=0, Sensitivity=1.0, MinWordLen=3, LockAutoAfterManualSwitch=1, InputMode=0
 (SendInput=0 по умолчанию; сообщения в окно фокуса=1), HotUndoVk=19, HotFixSelVk=19(Shift),
 HotFixWordVk=32(Ctrl), HotRuVk=160(тап), HotEnVk=161(тап), HotAutoToggleVk=0
 (глобальный тумблер паузы, по умолчанию не назначен), Exclusions=(терминалы +
-менеджеры паролей; на Windows + игры), ThemeMode, DefaultsV=13 (macOS) / 10 (Windows)`.
-Миграции v1.3.1: macOS `defaultsV 13` — `LockAutoAfterManualSwitch=0` и
-санитизация `accepted.txt` (§12); Windows `DefaultsV 10` — санитизация
-`accepted.txt`; чистая установка Windows сохраняет дефолты конструктора
-(`DefaultsV=10`) без прогона старых миграций. Нет `settings.ini`, но есть
-`accepted.txt` (апгрейд с v1.2.x без сохранённых настроек) — санитизация `accepted.txt`
-выполняется однократно и фиксируется записью `DefaultsV=13` / `DefaultsV=10` (§12).
+менеджеры паролей; на Windows + игры), ThemeMode, DefaultsV=14 (macOS) / 11 (Windows)`.
+Миграции: в v1.3.1 `defaultsV 13` / `DefaultsV 10` санитизировали `accepted.txt` (§12); в v1.4.1 `defaultsV 14` (macOS) и `DefaultsV 11` (Windows) возвращают включённый по умолчанию `LockAutoAfterManualSwitch=1` для сессионного лока `ManualSession` (§6.3, §25). Чистая установка сразу стартует с `LockAutoAfterManualSwitch=1` и актуальным `DefaultsV=14` / `11` (§12).
 
 `MinWordLen` (по умолчанию `3`) активно участвует в словесных воротах обеих платформ:
 слова короче `MinWordLen` не авто-конвертируются, кроме закрытого белого списка
@@ -1111,6 +1099,11 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 39. (v1.4.0) Публичный потокобезопасный UI API `Engine` (`LastConversion` вне `class Engine` с `wordToBan`/`canUndo = undoPending`, `undoRecentFromUi`, `banRecentWordFromUi`, `getRejectedWords`, `addRejectedWord`, `removeRejectedWord`, `isAppExcluded`, `setAppExcluded`, `switchLayoutExplicit`, `resetSettingsToDefaults`, `GetExternalLayoutLang` / `lastExternalApp*`, уведомления UI на главном потоке) сохраняет точку отката (включая сохранение `AXObserver` и хэшей окна/поля на macOS) и отслеживаемое внешнее приложение при открытии/клике по поповеру трея, возврате фокуса и взаимодействии с системным треем; для `SelfTest` и `UITest` предусмотрена полная изоляция (`SettingsStore.overrideDir` / `OverrideDir`, неизменный поэкземплярный `storageDir`, `flushIoForTesting()` / `FlushDeferred()` и `installHooks: false, manageAutostart: false`) (§24.4).
 40. (v1.4.0) Редизайн UI v2 на обеих платформах (§24.5): компактный поповер (`StatusPopoverView`) / окно меню-бара `308 pt/px` с toggle по левому клику (включая 200 мс антидребезг на обеих платформах), `⚙`, сегментом `Русская RU / English EN` без закрытия поповера (без `WS_EX_NOACTIVATE`), карточкой последней замены (`↩ Вернуть` при `canUndo && !undone`, `+ В словарь` при `wordToBan != nil`), позитивным тумблером текущей программы (`isLastExternalAppExcluded` / снятие всех ключей `proc`/`exec`/`bundle`) и условным баннером разрешений macOS (`!OnboardingAssessment.allReady`); окно настроек `680×520` на 4 вкладки с мгновенным автосохранением (`✓ Сохранено`, без футера `Сбросить/Сохранить` и модалки `isDirty`, синк `pastePlain = (hotPasteVk != 0)`, `exclusions` и `paused` берутся из живого `engine.s` и не откатываются при одновременной работе поповера и настроек), тегами-чипами словаря и программ (`setAppExcluded`/`SetAppExcluded`) и безопасным сбросом к дефолтам без потери `learned.txt`/`accepted.txt`/`exclusions`.
 41. (v1.4.0) Версия `1.4.0`, изолированные регрессии `SelfTest` (macOS + Windows C# 5, включая `tls`/`crm`, все 40 акронимов в ядре EN и `setLastExternalAppForTesting`/`SetLastExternalAppForTesting`), поддержка `UI_PAGE=popover` и `680×520` в `UITest` (с `overrideDir` до `SettingsStore.load()`), синхронизация `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `ADR-005` (§24.6).
+42. (v1.4.1) Взведение `ManualSession` после длинного простоя (`> 40 с`) обязательно обновляет `lastInputAt`/`_lastInputTick`, поэтому первая же буква не сбрасывает лок; при активном локе автоконвертация пропускает **все** слова подряд (`ghbdtn`, `vbh`, `ntcn`…) без пробития со 2-го слова (`unambiguousForgotSwitch` и `autoLockedWordsTyped` удалены) и без 10-секундного потолка; ручной переворот (`Option` / хоткеи) продолжает работать (§6.3, §25).
+43. (v1.4.1) Скользящий порог простоя сессии — **`40.0 с` / `40000 мс`** от последнего реального не-модификаторного `keyDown` (исключая диагностическую клавишу `F8`): пауза `< 40 с` (например, `35 с`) сохраняет лок, пауза `>= 40 с` снимает лок и возвращает штатную автоконвертацию (§25).
+44. (v1.4.1) Завершение сессии до 40 с (§25): в фазе `Armed` (`!autoLockedHasTyped && < 5 с`) внешний клик и смена окна/поля сохраняют лок; в фазе `Typing` (`autoLockedHasTyped == true`) внешний клик мышью, переход в другое внешнее окно/поле или отправка по голому `Enter` (macOS — через 80 мс по `PasswordGuard.focusedFieldInfo()`: пустое поле / `AXTextField`/`AXSearchField`/`AXComboBox` / `nil` → снять, непустое `AXTextArea`/`AXWebArea` → сохранить; Windows — голый `Enter` снимает) снимают лок; `Shift+Enter`, стрелки редактирования внутри поля и визит в собственный UI OpenSwitcher с возвратом в то же внешнее окно сохраняют лок.
+45. (v1.4.1) `LockAutoAfterManualSwitch = true` по умолчанию и миграция `defaultsV < 14` (macOS) / `DefaultsV < 11` (Windows); отключение флага в `apply`/`Apply` немедленно сбрасывает лок; подпись строки в настройках («Основное»): `Не вмешиваться после ручного выбора языка` / `После нажатия Shift автозамена ждёт конца сообщения, смены поля или паузы 40 с` (§25).
+46. (v1.4.1) Версия `1.4.1` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `win/src/UI/UiTheme.cs` (`AppVersion`, рисуется в `win/src/UI/Controls.cs`); детерминированные тесты `ManualSession` + миграции в `SelfTest.swift` и `SelfTest.cs` (строгий C# 5); синхронизация `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `ADR-005` (§25).
 
 ---
 
@@ -1135,7 +1128,7 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - Ручное стирание свежей автозамены серией `Backspace` (`Ctrl+BS`/`Opt+BS`), `Cmd+Z`/`Ctrl+Z` или немедленным `Option`-тапом автоматически заносит слово в `learned.txt` (`rejected`) и ставит кулдаун 5 с. **v1.3.1: запись по `Backspace`/`Opt+BS`/`Cmd+BS`/`Ctrl+BS` ОТМЕНЕНА** (нарушала Запрет №7, §0.0) — остались мгновенный `Cmd+Z`/`Ctrl+Z` и `Option`-тап, с плашкой.
    - Голые цифры `0..9`, `_` (`Shift+-`), префиксы `/`, `@`, `#`, `$` и пути `слово/путь` не триггерят автоконвертацию и помечают токен как `wordTainted` до пробела/`Enter`. Защищены `ALL_CAPS`-аббревиатуры (`TV`, `API`, `SDK`) и `camelCase`/`PascalCase` (`JoeSnow`, `iPhone`).
    - Правило `dict-over-score` и поиск опечаток `dictNeighbor` используют только чистое ядро словаря (`hasCore` / `HasCore`, без `WordDataHuge`), а `dictNeighbor` работает за $O(L)$ (< 0.1 мс). v1.3.1: добавлено отдельное правило `Huge dict-over-score` со строгими порогами (§5 шаг 14а, §22).
-   - Умный `LockAutoAfterManualSwitch`: первое слово после ручного переключения защищено на 100%, а на последующих словах лок автоматически снимается при наборе длинного (≥ 4 букв) однозначного слова другого языка (`cfqn` → `сайт`). v1.3.1: порог ≥ 3 букв без `!possibleWord(cur)` (§6.3).
+   - Умный `LockAutoAfterManualSwitch`: первое слово после ручного переключения защищено на 100%, а на последующих словах лок автоматически снимается при наборе длинного (≥ 4 букв) однозначного слова другого языка (`cfqn` → `сайт`). v1.3.1: порог ≥ 3 букв без `!possibleWord(cur)` (§6.3). **v1.4.1:** заменён на полный сессионный лок `ManualSession` (таймаут простоя 40 с, без пробития со 2-го слова и без 10-с потолка; §6.3, §25).
 
 ---
 
@@ -1419,7 +1412,7 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - Все `ChoiceSeg` оформлены как приподнятая таблетка с мягкой тенью (без синей рамки вокруг выбранного варианта).
    - Синхронизация `pastePlain` на macOS: так как отдельный тумблер `Вставка без форматирования` в UI v2 убран и управление сведено к хоткею + `×`, при загрузке модели `!s.pastePlain` отображает пустой хоткей (`hkPasteVk = 0`, `hkPasteMods = 0`), а при автосохранении выставляется `s.pastePlain = (s.hotPasteVk != 0)`.
    - **4 вкладки и их содержимое:**
-     1) **Основное:** 5 элементов управления человеческим языком (`Автоматически исправлять раскладку`, `Исправлять перед отправкой по Enter`, `Не трогать первое слово после смены языка`, `Чувствительность`: `[ Точно | Баланс | Максимум ]` с живой подсказкой, `Показывать подсказку у курсора`) + карточка **Проверить работу** с полем ввода (`sandboxFocused` / `SandboxHandle`).
+     1) **Основное:** 5 элементов управления человеческим языком (`Автоматически исправлять раскладку`, `Исправлять перед отправкой по Enter`, `Не вмешиваться после ручного выбора языка` — *v1.4.1, в v1.4.0 называлась «Не трогать первое слово после смены языка»*, `Чувствительность`: `[ Точно | Баланс | Максимум ]` с живой подсказкой, `Показывать подсказку у курсора`) + карточка **Проверить работу** с полем ввода (`sandboxFocused` / `SandboxHandle`).
      2) **Клавиши:** карточка переворота и вставки (на macOS — **тумблер** `Быстрый переворот клавишей Option (⌥)` для `optionFlip`; на обеих платформах — хоткеи с кейкапом и кнопкой `×` очистки: `Перевернуть последнее слово`, `Перевернуть выделенный текст`, `Отменить автозамену`, и на macOS `Вставить текст без форматирования`) + карточка `Быстрое переключение языка` (хоткеи с кейкапом и `×`: `Включить Русский`, `Включить English`, `Поставить на паузу / возобновить`) + свёрнутый блок `Дополнительные жесты Shift` (`Двойное нажатие Shift меняет язык` с понятной подсказкой, если занят одиночный Shift, на macOS + `Левый и правый Shift вместе — пауза`).
      3) **Словарь и программы:** секция **Слова-исключения (никогда не исправляются)** с тегами-чипами из `getRejectedWords()` + `×`, пустым состоянием и строкой добавления `+ В словарь`; секция **Программы, где автозамена выключена** с тегами-чипами из `exclusions` + `×`, кнопкой `+ Добавить «<АктивноеПриложение>»` и (на macOS через `NSOpenPanel` в `/Applications`, на Windows через `OpenFileDialog` с нормализацией ключа через `Path.GetFileName(path).ToLowerInvariant()`) выбором программы вручную. Никакого открытия сырых `.txt` в внешнем редакторе.
      4) **Система:** `Оформление` (`[ Авто | Светлое | Тёмное ]`), `Запускать при входе в систему`, `Сохранять буфер обмена`, *(Windows)* `Совместимость с антивирусами` (`InputMode = 1` / `0`), *(macOS)* `Системные разрешения macOS` со статусом из `OnboardingAssessment` и кнопкой `Проверить` (открывает `OnboardingWindowController.show(engine: engine)`), `Подробный отчёт для диагностики` (`devLog`) + кнопка `Открыть журнал` при активном тумблере. Внизу под карточкой: слева `Вернуть заводские настройки…` → встроенное подтверждение `Подтвердить сброс` / `Отмена` (`resetSettingsToDefaults()`, без очистки личного словаря и исключений программ!), справа красное действие `Выключить OpenSwitcher`.
@@ -1437,3 +1430,68 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
    - Версия `1.4.0` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `UiTheme.cs` (`AppVersion`, рисуется в `Controls.cs`).
    - Синхронно обновлены `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `docs/adr/ADR-005-input-injection-undo-and-concurrency.md`.
    - Все `.cs` файлы в `win/src/**/*.cs` соблюдают строгий C# 5 (без `$""`, `?.`, `?[]`, `nameof`, `out var`, expression-bodied членов и конфликта имён `CS0136`).
+
+---
+
+## 25. Ревизия 1.4.1 (macOS + Windows): Сессионный лок ручного выбора языка (`ManualSession`, 40 с)
+
+### 25.1. Конечная машина `ManualSession` (`Engine.swift`, `Engine.cs`)
+
+Константы (идентичные по семантике на macOS и Windows):
+- `manualSessionIdleSec: TimeInterval = 40.0` (macOS) / `SessionPauseMs = 40000` (Windows) — скользящий порог простоя от последнего реального не-модификаторного `keyDown`;
+- `preInputGraceSec: TimeInterval = 5.0` (macOS) / `PreInputGraceMs = 5000` (Windows) — окно пред-ввода в фазе `Armed`.
+
+Состояние сессионного лока инкапсулируется в тестируемой структуре/классе **`ManualSession`** (в Windows — на уровне namespace `OpenSwitcher.Core` вне `class Engine` во избежание `CS0102`), используемой внутри `Engine` и напрямую в `SelfTest`:
+- `locked` (`autoLocked` / `_autoLocked`: `Bool` / `bool`) — активен ли замок;
+- `armedAt` (`autoLockedAt` / `_autoLockedAt`: `TimeInterval` / `int TickCount`) — время взведения лока;
+- `lastInputAt` (`Engine.lastInputAt` / `Engine._lastInputTick` синхронизируется с часами сессии) — время последнего реального не-модификаторного нажатия (обязательно обновляется при `arm`!);
+- `hasTyped` (`autoLockedHasTyped` / `_autoLockedHasTyped`: `Bool` / `bool`) — введён ли хотя бы один символ набора в текущей сессии (`Armed` = `!hasTyped`, `Typing` = `hasTyped`);
+- `generation` (`autoLockGen`: `UInt64`, macOS) — монотонный счётчик поколений для безопасной отложенной AX-проверки после `Enter` (`80 мс`).
+- Поля `autoLockedWordsTyped` / `_autoLockedWordsTyped`, `autoLockedLang` и эвристика пробития `unambiguousForgotSwitch` / `unambiguousForgot` полностью удаляются.
+
+**Переходы:**
+1. **Взведение (`lockAutoSwitch()` на macOS / `ArmManualLock()` на Windows):**
+   Вызывается только при `s.lockAutoAfterManualSwitch == true` во всех 6 точках ручного/явного переключения или явной коррекции:
+   - macOS: `updateForeground()` (внешняя смена раскладки в том же окне), `switchToLanguageOnTap(_:)`, `switchToOtherLayoutOnTap()`, `undoLastConversionOnTap(...)`, `selPollTickOnMain()`, `switchLayoutExplicit(_:)`;
+   - Windows: `UpdateForeground()` (внешняя смена раскладки в том же окне при прохождении grace), `SwitchToLanguage(int)`, `UndoLastConversion(...)`, `SelPollTick(...)`, `SwitchToOtherLayout()`, `SwitchLayoutExplicit(int)`.
+   Действие: `locked = true; armedAt = now; lastInputAt = now; hasTyped = false; generation += 1`.
+2. **Деактивация настройкой:** при вызове `apply(_:)` / `Apply(_:)`, если `!settings.lockAutoAfterManualSwitch`, немедленно сбрасывать `locked = false; hasTyped = false`.
+3. **Нажатие клавиши (`!isModifier`, исключая служебную метку `F8`: `0x64` на macOS, `0x77` на Windows):**
+   - Сначала проверка простоя `40 с`: если `locked && elapsed(now, max(lastInputAt, armedAt)) >= 40.0 с` (на Windows `unchecked(nowTick - _lastInputTick) >= SessionPauseMs`, причём при взведении `_lastInputTick = nowTick`), снять лок (`auto-unlock: session idle >=40s`).
+   - Обновить `lastInputAt = now` / `_lastInputTick = nowTick`.
+   - Переход `Armed → Typing` (`hasTyped = true`), когда `locked == true` и нажата обычная клавиша ввода без командных модификаторов (`!cmdMods`): буква (включая символы, поглощённые в окне gap-компенсации `shouldForwardViaInjector` / `TrySwallowGapKey`), цифра (`!cmdMods`), разделитель/пробел (`!cmdMods`), `Backspace` (`!cmdMods`), либо `Shift+Enter` (перенос строки).
+   - Стрелки и прочая навигация (`Left`/`Right`/`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`, F-клавиши, `Esc`/`Tab`) лок **не сбрасывают** (если не истекли 40 с простоя) и сами по себе до первого символа `hasTyped` не выставляют.
+4. **Проверка в воротах (`tryConvertWord` / `TryConvertWord`):**
+   Когда `!manual && s.lockAutoAfterManualSwitch && autoLocked`: если лок не истёк по `>= 40.0 с`, безусловно логировать `convert skip: locked` и возвращать `false` на всех словах подряд (ни 10-с потолок от момента тапа, ни 2-е слово не пробивают защиту). Ручные действия (`manual == true`) продолжают выполняться всегда.
+5. **Отправка / `Enter`:**
+   - **`Shift+Enter`** (`shift && !cmdMods`): лок сохраняется (на обоих платформах, и переводит `hasTyped = true`).
+   - **Голый `Enter` (`!shift && !cmdMods`, включая `KeypadEnter` на macOS) при `locked && hasTyped`:**
+     - **macOS (`Engine.swift`):** запомнить `let gen = manualSession.generation` и через `DispatchQueue.main.asyncAfter(deadline: .now() + 0.08)` на главном потоке прочитать `PasswordGuard.focusedFieldInfo()` (возвращает `(text: String, role: String)?`, читая `kAXRoleAttribute` у того же текстового/фокусного `AXUIElement`, по таймауту `0.05` с). Если на `main` (и повторно внутри `performOnTapThread` с проверкой `manualSession.generation == gen`) выполнено `info == nil || info.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || info.role == "AXTextField" || info.role == "AXSearchField" || info.role == "AXComboBox"` — снять лок (`unlockManualSession("enter submitted")`). Если же поле непустое многострочное (`AXTextArea` / `AXWebArea`), лок сохраняется для следующего абзаца. Логика решения выносится в чистую функцию `ManualSession.shouldUnlockAfterEnter(fieldInfo:)`, доступную из `SelfTest`.
+     - **Windows (`Engine.cs`):** при голом `Enter` (`vk == 0x0D && !ctrl && !alt && !win && !shift`) и `_manualSession.Locked && _manualSession.HasTyped` немедленно снять лок (`UnlockManualSession("enter submitted")`).
+6. **Смена фокуса, окна и клик мышью:**
+   - **Свой UI (`fgIsOwnApp` на macOS / `IsOwnOrTrayHwnd` на Windows):** открытие поповера/окна настроек OpenSwitcher и последующий возврат в **то же** внешнее приложение/окно (на macOS `prevExternalPid` сохраняется до обновления `_lastExternalPid`; на Windows отслеживается `_lastExternalHwnd`) **сохраняют** `autoLocked` (через `preserveManualLock: true`).
+   - **Внешний клик мышью (`onMouseDown` при `!inOwnUi` / `MouseProc` при `!clickOwnUi`, проверяемом когда `_undoPending || _manualSession.Locked`):** если `hasTyped || elapsed(now, armedAt) >= 5.0 с` → снять лок; в фазе `Armed` (`!hasTyped && < 5.0 с`) → сохранить лок.
+   - **Переход в другое внешнее приложение / окно / другое поле (`AXFocusedWindowChanged`, `AXFocusedUIElementChanged` при `now - lastLetterAt > 0.25`, `UpdateForeground` / `WinEventProcHandler`):** coalescing в `requestSessionReset(preserveUndo:preserveManualLock:)` идёт строго через логическое `&&` (как для `preserveUndo`). Для внешнего перехода `preserveManualLock = false`: в фазе `Armed` (`!hasTyped && < 5.0 с`) лок сохраняется, при `hasTyped || >= 5.0 с` — немедленно снимается.
+7. **Точечное исправление карточек Windows (`Engine.cs`):**
+   - `Engine.LastExternalAppName` при пустом `_lastExternalProc` возвращает `IsOwnOrTrayHwnd(_fgHwnd) ? "" : (_fgProc ?? "")` (устраняет показ собственного процесса в карточке до первого внешнего окна, аналогично macOS `Engine.swift`).
+
+### 25.2. Миграция дефолта, UI, тесты, версия `1.4.1` и документация
+
+1. **Настройки и миграция:**
+   - `macos/Sources/OpenSwitcherKit/Core/Settings.swift`: `public var lockAutoAfterManualSwitch = true`, `public var defaultsV = 14`; в `SettingsStore.migrate` добавить шаг `if s.defaultsV < 14 { s.lockAutoAfterManualSwitch = true; s.defaultsV = 14; migrated = true }`.
+   - `win/src/Core/Settings.cs`: `public bool LockAutoAfterManualSwitch = true;`, `public int DefaultsV = 11;`; в `SettingsStore.Load()` добавить шаг `if (s.DefaultsV < 11) { s.LockAutoAfterManualSwitch = true; s.DefaultsV = 11; Save(s); }`.
+2. **Тексты UI (вкладка «Основное», обе платформы):**
+   - `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` (`MainPage`) и `win/src/UI/SettingsForm.cs`:
+     - Заголовок строки: **`Не вмешиваться после ручного выбора языка`**
+     - Подпись: **`После нажатия Shift автозамена ждёт конца сообщения, смены поля или паузы 40 с`**
+3. **`SelfTest` (`macos/Sources/OpenSwitcherKit/SelfTest.swift`, `win/src/SelfTest.cs`):**
+   - Добавить детерминированные проверки `manual-session`:
+     1) Взведение после длинного простоя (`> 40 с`) обновляет часы ввода и не сбрасывает лок на первом символе;
+     2) Непрерывный ввод **нескольких слов подряд** (`ghbdtn`, `vbh`, `ntcn` — 1-е, 2-е, 3-е слова, а также спустя `> 10 с` от взведения при активном наборе) полностью блокируется от автозамены и на реальном `Engine.tryConvertWord` / `TryConvertWord` с `ManualSession`, а ручной переворот не блокируется;
+     3) Пауза `< 40 с` (`35 с`) сохраняет лок, пауза `>= 40 с` (`40.0 с` / `40000 мс`) снимает лок и возвращает автоконвертацию (`F8` не продлевает таймер);
+     4) Границы `Armed` vs `Typing`: клик/смена окна при `!hasTyped && < 5 с` сохраняют лок, при `hasTyped` или `>= 5 с` — снимают; посещение собственного UI с возвратом в то же окно и стрелки сохраняют лок; голый `Enter` снимает (на macOS `shouldUnlockAfterEnter` проверен для пустого чата, `AXTextField`, `nil` и сохранён для непустого `AXTextArea`/`AXWebArea`), `Shift+Enter` сохраняет; отключение `LockAutoAfterManualSwitch` в `apply`/`Apply` немедленно сбрасывает лок;
+     5) Проверка миграции в изолированной `overrideDir` / `OverrideDir`: `DefaultsV=13, LockAutoAfterManualSwitch=0` → `DefaultsV=14, LockAutoAfterManualSwitch=1` (macOS) и `DefaultsV=10, LockAutoAfterManualSwitch=0` → `DefaultsV=11, LockAutoAfterManualSwitch=1` (Windows), а на Windows дополнительно проверка `LastExternalAppName` при пустом внешнем окне.
+4. **Версия `1.4.1` и документация:**
+   - Версия **`1.4.1`** в `macos/build.sh` (`CFBundleShortVersionString`), `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` (`Версия 1.4.1`) и `win/src/UI/UiTheme.cs` (`AppVersion = "1.4.1"`, рисуется в `win/src/UI/Controls.cs`).
+   - Обновить `README.md`, `macos/README.md` (включая уточнение строки про паузу только в поповере для macOS) и `win/README.md`.
+   - Весь код в `win/src/**/*.cs` сохраняет строгий C# 5 (`.NET Framework 4.0 csc.exe`, без C# 6+, `CS0136`, `CS0102`).

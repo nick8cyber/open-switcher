@@ -154,3 +154,13 @@
      (задаётся в `UITest` до `SettingsStore.load()`), `installHooks: false, manageAutostart: false`,
      `setLastExternalAppForTesting` / `SetLastExternalAppForTesting`, `flushIoForTesting()` (macOS) и
      `FlushDeferred()` перед проверкой файлов и `Engine.Dispose()` (Windows) до удаления временной папки.
+
+## Обновление 1.4.1
+
+1. **Единая конечная машина `ManualSession` (`Engine.swift`, `Engine.cs`, §6.3, §25):**
+   - Взведение (`lockAutoSwitch()` / `ArmManualLock()`) **обязательно обновляет `lastInputAt` / `_lastInputTick`** одновременно с `armedAt`, чтобы первая буква после долгой паузы (`> 40 с`) никогда не попадала под ложный сброс по устаревшему времени ввода.
+   - Удалены обход со 2-го слова (`autoLockedWordsTyped`, `unambiguousForgotSwitch`) и жёсткий 10-секундный потолок от `autoLockedAt`: пока сессия активна, автоконвертация пропускает все слова до истечения **скользящего порога простоя `40 с` (`40000 мс`)** от последней не-модификаторной клавиши (исключая диагностический маркер `F8` и учитывая символы в окне gap-компенсации), либо до раннего завершения сессии.
+   - Разделены фазы `Armed` (`!hasTyped`, защита пред-ввода `< 5 с` от кликов и смены фокуса при сценарии «Shift → клик в поле») и `Typing` (`hasTyped == true`): внешний клик и смена внешнего окна/поля снимают лок только после начала набора или по истечении `>= 5 с`, тогда как стрелки навигации и посещение собственного UI OpenSwitcher с возвратом в то же внешнее окно (`prevExternalPid` / `_lastExternalHwnd`) сохраняют лок через `&&`-слияние в `requestSessionReset(preserveUndo:preserveManualLock:)`.
+2. **Потокобезопасная проверка `Enter` по AX на macOS (`PasswordGuard.focusedFieldInfo`, `autoLockGen`):**
+   - После голого `Enter` / `KeypadEnter` в фазе `Typing` `Engine` сохраняет поколение `autoLockGen` на потоке тапа и через `80 мс` на `main` запрашивает `PasswordGuard.focusedFieldInfo()` (значение и `kAXRoleAttribute` того же фокусного элемента с таймаутом `0.05` с). Решение `ManualSession.shouldUnlockAfterEnter(fieldInfo:)` исполняется обратно на потоке тапа через `performOnTapThread`, снимая лок при пустом тексте (отправка в чате), однострочных ролях (`AXTextField`, `AXSearchField`, `AXComboBox`) или недоступном AX (`nil`), и сохраняя лок при оставшемся тексте в многострочном редакторе (`AXTextArea`, `AXWebArea`). `Shift+Enter` и на Windows голый `Enter` завершают/сохраняют сессию детерминированно без кросс-поточного опроса.
+3. **Дефолт и детерминированное тестирование:** `LockAutoAfterManualSwitch = true` по умолчанию возвращён миграциями `defaultsV = 14` (macOS) и `DefaultsV = 11` (Windows); проверка `ManualSession` и миграций в `SelfTest` не использует `sleep` благодаря явному параметру времени `now`.
