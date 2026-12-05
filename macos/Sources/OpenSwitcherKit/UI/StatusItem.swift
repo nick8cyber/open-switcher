@@ -37,6 +37,7 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
     private var observers: [NSObjectProtocol] = []
     private var buttonWindowObservers: [NSObjectProtocol] = []
     private var popoverWindowObservers: [NSObjectProtocol] = []
+    private var settingsWindowObservers: [NSObjectProtocol] = []
 
     public var settingsWindow: SettingsWindowController?
 
@@ -46,7 +47,9 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     deinit {
         let nc = NotificationCenter.default
-        for o in observers + buttonWindowObservers + popoverWindowObservers { nc.removeObserver(o) }
+        for o in observers + buttonWindowObservers + popoverWindowObservers + settingsWindowObservers {
+            nc.removeObserver(o)
+        }
     }
 
     public func initItem() {
@@ -245,15 +248,32 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
 
     // ------------------------------------------------------------ защищённые зоны (§24.4 п.4)
 
-    /// Экранные AppKit-прямоугольники статус-кнопки и открытого поповера: клик по ним
-    /// не ломает точку отката последней автозамены.
+    /// Экранные AppKit-прямоугольники статус-кнопки, открытого поповера и видимого окна
+    /// настроек: клик по ним не ломает точку отката последней автозамены и сессионный лок
+    /// `ManualSession` (v1.4.1, §25.1 п.6: вкладки, контролы и `×` окна настроек — `inOwnUi`).
     private func updateProtectedRects(includePopover: Bool = true) {
         var rects: [CGRect] = []
         if let w = item?.button?.window { rects.append(w.frame) }
         if includePopover, let pop = popover, pop.isShown, let w = pop.contentViewController?.view.window {
             rects.append(w.frame)
         }
+        if let w = settingsWindow?.window, w.isVisible {
+            rects.append(w.frame)
+        }
         engine.setProtectedUiRects(rects)
+    }
+
+    /// Перемещение/ресайз окна настроек обновляет его защищённый прямоугольник.
+    private func observeSettingsWindow() {
+        let nc = NotificationCenter.default
+        for o in settingsWindowObservers { nc.removeObserver(o) }
+        settingsWindowObservers.removeAll()
+        guard let w = settingsWindow?.window else { return }
+        settingsWindowObservers = [NSWindow.didMoveNotification, NSWindow.didResizeNotification].map { name in
+            nc.addObserver(forName: name, object: w, queue: .main) { [weak self] _ in
+                self?.updateProtectedRects()
+            }
+        }
     }
 
     private func observeButtonWindow() {
@@ -312,12 +332,22 @@ public final class StatusItemService: NSObject, NSPopoverDelegate {
         closePopoverNow(intent: .ownUi)
         if let w = settingsWindow {
             w.show()
+            updateProtectedRects()
             return
         }
         let w = SettingsWindowController(engine: engine)
-        w.onClose = { [weak self] in self?.settingsWindow = nil }
+        w.onClose = { [weak self] in
+            guard let self = self else { return }
+            self.settingsWindow = nil
+            let nc = NotificationCenter.default
+            for o in self.settingsWindowObservers { nc.removeObserver(o) }
+            self.settingsWindowObservers.removeAll()
+            self.updateProtectedRects()
+        }
         settingsWindow = w
         w.show()
+        observeSettingsWindow()
+        updateProtectedRects()
     }
 
     /// Онбординг-окно: живой статус разрешений, инструкция и диагностика.
