@@ -34,6 +34,60 @@ namespace OpenSwitcher.Core
         }
     }
 
+    /// <summary>v1.4.1 (§6.3, §25): сессионный лок после ручного выбора языка. Объявлен на уровне
+    /// пространства имён (вне class Engine), чтобы поле Engine не конфликтовало с типом (CS0102).
+    /// Все методы принимают явный nowTick (Environment.TickCount) и считают интервалы через
+    /// unchecked(nowTick - ...) — переполнение TickCount (~24.8 сут) безопасно, SelfTest — без Sleep.
+    /// Фазы: Armed (!HasTyped) — клики/смена окна до первого символа в течение PreInputGraceMs
+    /// лок сохраняют; Typing (HasTyped) — лок держится до Enter, внешнего клика/окна или паузы.</summary>
+    public sealed class ManualSession
+    {
+        /// <summary>Скользящий порог простоя от последнего реального не-модификаторного keydown.</summary>
+        public const int SessionPauseMs = 40000;
+        /// <summary>Окно пред-ввода фазы Armed («нажал Shift → кликнул в поле → печатает»).</summary>
+        public const int PreInputGraceMs = 5000;
+
+        public bool Locked;
+        public int ArmedTick;
+        public int LastInputTick;
+        public bool HasTyped;
+
+        /// <summary>Взведение: часы ввода обновляются вместе с ArmedTick — первая буква после
+        /// долгой паузы не снимает лок по устаревшему времени ввода.</summary>
+        public void Arm(int nowTick)
+        {
+            Locked = true;
+            ArmedTick = nowTick;
+            LastInputTick = nowTick;
+            HasTyped = false;
+        }
+
+        public void Unlock()
+        {
+            Locked = false;
+            HasTyped = false;
+        }
+
+        /// <summary>Простой сессии достиг порога SessionPauseMs.</summary>
+        public bool IsIdleExpired(int nowTick)
+        {
+            return Locked && unchecked(nowTick - LastInputTick) >= SessionPauseMs;
+        }
+
+        /// <summary>Фаза Armed и окно пред-ввода ещё не истекло.</summary>
+        public bool InPreInputGrace(int nowTick)
+        {
+            return !HasTyped && unchecked(nowTick - ArmedTick) < PreInputGraceMs;
+        }
+
+        /// <summary>Внешний клик / переход в другое внешнее окно снимает лок только в фазе Typing
+        /// или после окна пред-ввода.</summary>
+        public bool ShouldUnlockOnExternalFocus(int nowTick)
+        {
+            return Locked && !InPreInputGrace(nowTick);
+        }
+    }
+
     /// <summary>
     /// Сердце программы: низкоуровневые хуки, буфер слова, детект неверной раскладки,
     /// исполнение исправлений (по Enter, по концу слова, хоткеями, double-Shift).
@@ -88,10 +142,10 @@ namespace OpenSwitcher.Core
         private int _tapDownTick;
         private int _lastTapDoneTick;        // когда прошлёл последний успешный тап-переключатель (для дребезг-фильтра)
         private bool _tapAlone;              // между нажатием и отпусканием не было других клавиш
-        private bool _autoLocked;            // юзер сам выбрал раскладку — автодетект защищает минимум первое слово
-        private int _autoLockedWordsTyped;   // сколько слов набрано после ручного выбора раскладки
-        private int _lastInputTick;          // последний НЕмодификаторный keydown — отсчёт паузы между сеансами
-        private const int SessionPauseMs = 3000; // пауза в наборе дольше этого = сеанс кончился, лок отпускает
+        // v1.4.1 (§6.3, §25): сессионный лок ручного выбора языка — автодетект молчит на ВСЕХ словах
+        // сессии до Enter, внешнего клика/окна (по фазам Armed/Typing) или паузы 40 с
+        private readonly ManualSession _manualSession = new ManualSession();
+        private int _lastInputTick;          // последний НЕмодификаторный keydown (без F8) — синхронен с _manualSession.LastInputTick
         private int _wdTicks;                // счётчик тиков watchdog'а (heartbeat раз в 10 тиков)
         private int _noFlipUntil;            // кулдаун после ручной правки: юзер чинит текст сам — не мешаем
         private int _markCount;              // счётчик пользовательских меток в журнале (Ctrl+F12)
@@ -341,6 +395,8 @@ namespace OpenSwitcher.Core
         public void Apply(Settings settings)
         {
             S = settings;
+            // v1.4.1 (§25.1 п.2): выключение настройки немедленно сбрасывает сессионный лок
+            if (settings != null && !settings.LockAutoAfterManualSwitch) _manualSession.Unlock();
             if (SettingsApplied != null) SettingsApplied();
         }
 
@@ -364,18 +420,20 @@ namespace OpenSwitcher.Core
         private void UpdateForeground()
         {
             IntPtr prevHwnd = _fgHwnd;
+            // v1.4.1 (§25.1 п.6): последнее внешнее окно ДО обновления _lastExternalHwnd —
+            // возврат в него из своего UI сессионный лок не снимает
+            IntPtr prevExternalHwnd = _lastExternalHwnd;
             _fgHwnd = Native.GetForegroundWindow();
 
             // Окно сменилось, а WinEvent мог не дойти (доставка EVENT_SYSTEM_FOREGROUND
             // ненадёжна: события теряются, когда система занята или хук отключён по
             // таймауту). Детектим смену окна сами — это та же «новая сессия ввода»:
-            // снимаем лок автодетекта и сбрасываем состояние, как в WinEventProcHandler.
+            // сбрасываем состояние, как в WinEventProcHandler (сессионный лок — по фазам §25).
             if (_expectedValid && _fgHwnd != IntPtr.Zero && prevHwnd != IntPtr.Zero && prevHwnd != _fgHwnd)
             {
                 if (TestInjectMode)
                     Log("window-switch: " + _fgHwnd.ToInt64().ToString("X") + " (was " + prevHwnd.ToInt64().ToString("X") + ")");
-                _autoLocked = false;
-                _autoLockedWordsTyped = 0;
+                NoteForegroundChangeForSession(_fgHwnd, prevExternalHwnd, Environment.TickCount);
                 _wordTainted = false;
                 _spaceAtCaretTick = 0; // окно дедупа пробела не переносится в другое окно
                 // §24.4 п.4: своё окно/трей и возврат фокуса в окно отката точку отката не сбрасывают
@@ -422,8 +480,7 @@ namespace OpenSwitcher.Core
                 && S.LockAutoAfterManualSwitch
                 && unchecked(Environment.TickCount - _expectGraceUntil) >= 0)
             {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
+                ArmManualLock();
                 if (TestInjectMode)
                     Log("auto-lock: hkl=" + _fgHkl.ToInt64().ToString("X8") +
                         " expected=" + _expectedHkl.ToInt64().ToString("X8") +
@@ -512,6 +569,155 @@ namespace OpenSwitcher.Core
                 if (_fgProc == p) return true;
             }
             return false;
+        }
+
+        // ------------------------------------------------------------------ManualSession (v1.4.1, §6.3, §25)
+
+        /// <summary>Состояние сессионного лока (SelfTest читает и задаёт фазы напрямую).</summary>
+        internal ManualSession ManualSessionState
+        {
+            get { return _manualSession; }
+        }
+
+        /// <summary>Взвести сессионный лок (все 6 точек ручного/явного переключения и коррекции).</summary>
+        internal void ArmManualLock()
+        {
+            ArmManualLock(Environment.TickCount);
+        }
+
+        internal void ArmManualLock(int nowTick)
+        {
+            if (!S.LockAutoAfterManualSwitch) return;
+            _manualSession.Arm(nowTick);
+            _lastInputTick = nowTick; // часы ввода обновляются при взведении (§25.1 п.1)
+        }
+
+        /// <summary>Снять сессионный лок (Enter, внешний клик/окно, простой 40 с).</summary>
+        internal void UnlockManualSession(string reason)
+        {
+            bool was = _manualSession.Locked;
+            _manualSession.Unlock();
+            if (was) Log("auto-unlock: " + reason);
+        }
+
+        /// <summary>Свой UI (настройки/трей/панель задач) вне песочницы окна настроек: ввод там
+        /// не переводит сессию в Typing и Enter лок внешнего окна не снимает.</summary>
+        internal bool IsInOwnUiOutsideSandbox()
+        {
+            return IsOwnOrTrayHwnd(_fgHwnd) &&
+                   !(_fgHwnd == UiFormHandle && SandboxHandle != IntPtr.Zero && _fgFocus == SandboxHandle);
+        }
+
+        /// <summary>Реальный keydown: сначала проверка простоя 40 с, затем часы ввода. Модификаторы
+        /// и диагностическая метка F8 (0x77) часы не трогают — безусловно, и при DevLog.</summary>
+        internal void NoteRealKeyDownForSession(int vk, int nowTick)
+        {
+            int v = vk & 0xFF;
+            if (v == 0x77 || IsModifierVk((uint)v)) return;
+            if (_manualSession.Locked && unchecked(nowTick - _lastInputTick) >= ManualSession.SessionPauseMs)
+                UnlockManualSession("session idle >=40s");
+            _lastInputTick = nowTick;
+            _manualSession.LastInputTick = nowTick;
+        }
+
+        /// <summary>Клавиша набора текста: буква, цифра, Numpad-оператор, разделитель/пробел, Backspace.
+        /// Стрелки, навигация, Esc, Tab и F-клавиши набором не считаются.</summary>
+        internal static bool IsSessionTypingKey(int vk, bool shift)
+        {
+            return IsLetterVk(vk) || IsDigitVk(vk) || IsNumpadOpVk(vk) || IsSeparatorVk(vk, shift) || vk == 0x08;
+        }
+
+        /// <summary>Переход Armed → Typing и обработка Enter вне TryConvertWord (gap, suppress-ветка,
+        /// исключённое приложение): Shift+Enter → HasTyped; голый Enter при HasTyped снимает лок,
+        /// только если enterUnlocksNow. В своём UI вне песочницы и с Ctrl/Alt/Win — ничего.</summary>
+        internal void NoteSessionKey(int vk, bool shift, bool heldMods, bool enterUnlocksNow)
+        {
+            if (!_manualSession.Locked || heldMods || IsInOwnUiOutsideSandbox()) return;
+            if (vk == 0x0D)
+            {
+                if (shift) _manualSession.HasTyped = true;
+                else if (enterUnlocksNow && _manualSession.HasTyped) UnlockManualSession("enter submitted");
+                return;
+            }
+            if (IsSessionTypingKey(vk, shift)) _manualSession.HasTyped = true;
+        }
+
+        /// <summary>Enter в обычном пути OnKeyDown. СТРОГИЙ ПОРЯДОК (§25.1 п.5): сначала FixOnEnter-проверка
+        /// последнего слова (лок ещё активен и защищает его), и ТОЛЬКО ПОСЛЕ неё — Shift+Enter (HasTyped)
+        /// или снятие лока голым Enter. convert — TryConvertWord(word, 0x0D, false, false).</summary>
+        internal bool HandleEnterForSession(List<KeyRec> word, bool shift, bool heldMods, Func<List<KeyRec>, bool> convert)
+        {
+            bool converted = false;
+            if (!shift && !heldMods && S.FixOnEnter && convert != null)
+                converted = convert(word);
+            NoteSessionKey(0x0D, shift, heldMods, true);
+            return converted;
+        }
+
+        /// <summary>Клик мышью: свой UI лок сохраняет; внешний клик снимает его в фазе Typing или
+        /// после окна пред-ввода (в Armed &lt; 5 с — сохраняет).</summary>
+        internal void NoteMouseDownForSession(bool clickOwnUi, int nowTick)
+        {
+            if (clickOwnUi || !_manualSession.Locked) return;
+            if (_manualSession.ShouldUnlockOnExternalFocus(nowTick)) UnlockManualSession("external click");
+        }
+
+        /// <summary>Смена переднего окна. prevExternalHwnd — последнее внешнее окно ДО обновления
+        /// _lastExternalHwnd. Свой UI/трей и возврат в то же внешнее окно лок сохраняют; переход
+        /// в другое внешнее окно снимает его в фазе Typing или после окна пред-ввода.</summary>
+        internal void NoteForegroundChangeForSession(IntPtr newHwnd, IntPtr prevExternalHwnd, int nowTick)
+        {
+            if (!_manualSession.Locked) return;
+            if (IsOwnOrTrayHwnd(newHwnd)) return;
+            if (prevExternalHwnd != IntPtr.Zero && newHwnd == prevExternalHwnd) return;
+            if (_manualSession.ShouldUnlockOnExternalFocus(nowTick)) UnlockManualSession("window switch");
+        }
+
+        /// <summary>Шаг 3 ворот TryConvertWord (§5): до UpdateForeground/IsExcludedHere/GetLayouts.
+        /// manual — всегда пропуск; при активном локе блокирует ВСЕ слова сессии, пока простой
+        /// не достиг 40 с (тогда снимает лок и пропускает).</summary>
+        internal bool CheckManualSessionGate(bool manual, int nowTick)
+        {
+            if (manual) return true;
+            if (!S.LockAutoAfterManualSwitch || !_manualSession.Locked) return true;
+            if (unchecked(nowTick - _manualSession.LastInputTick) >= ManualSession.SessionPauseMs)
+            {
+                UnlockManualSession("session idle >=40s (gate)");
+                return true;
+            }
+            Log("convert skip: locked (typed=" + (_manualSession.HasTyped ? 1 : 0) +
+                " hkl=" + _fgHkl.ToInt64().ToString("X8") + " hwnd=" + _fgHwnd.ToInt64().ToString("X") + ")");
+            return false;
+        }
+
+        /// <summary>SelfTest (installHooks == false): симуляция активного собственного окна (настройки)
+        /// с непустым _fgProc и пустым последним внешним приложением. sandboxFocused — фокус в песочнице.</summary>
+        public void SetOwnForegroundForTesting(string procName, bool sandboxFocused)
+        {
+            if (UiFormHandle == IntPtr.Zero) UiFormHandle = new IntPtr(0x7E57A001);
+            if (SandboxHandle == IntPtr.Zero) SandboxHandle = new IntPtr(0x7E57A003);
+            _fgHwnd = UiFormHandle;
+            _fgFocus = sandboxFocused ? SandboxHandle : IntPtr.Zero;
+            _fgProc = procName ?? "";
+            _lastExternalProc = "";
+            _lastExternalHwnd = IntPtr.Zero;
+        }
+
+        /// <summary>SelfTest (installHooks == false): симуляция активного внешнего окна hwnd процесса
+        /// procName (кэш IsOwnOrTrayHwnd заполняется заранее — без вызовов Win32 по фиктивному hwnd).</summary>
+        public void SetExternalForegroundForTesting(IntPtr hwnd, string procName)
+        {
+            _ownCacheHwnd = hwnd;
+            _ownCacheVal = false;
+            _fgHwnd = hwnd;
+            _fgFocus = hwnd;
+            _fgProc = procName ?? "";
+        }
+
+        /// <summary>SelfTest: исключено ли приложение переднего окна (ворота IsExcludedHere).</summary>
+        internal bool IsExcludedHereForTesting()
+        {
+            return IsExcludedHere();
         }
 
         // ------------------------------------------------------------------PasswordGuard
@@ -624,7 +830,7 @@ namespace OpenSwitcher.Core
                             ? "pending (" + unchecked(Environment.TickCount - _undoTick) / 1000.0 + "s, '" + _undoText + "'" +
                               (_undoTailBroken ? ", tail broken" : "") + ")"
                             : "no") +
-                        " locked=" + (_autoLocked ? 1 : 0) +
+                        " locked=" + (_manualSession.Locked ? (_manualSession.HasTyped ? "typing" : "armed") : "no") +
                         " retroCand=" + (_prevSingle != null ? "'" + LayoutService.Render(_prevSingleHkl, _prevSingle) + "'" : "-") +
                         " suppress=" + (Environment.TickCount < _suppressUntil ? "yes" : "no") +
                         " mode=" + (TextConverter.InjectMode == 1 ? "msg" : "sendinput") +
@@ -675,19 +881,11 @@ namespace OpenSwitcher.Core
                     !IsFixWordHotkey(k) && !(_undoPending && isCtrlZ))
                     _keysSinceUndoPoint++;
 
-                // лок живёт только внутри сеанса набора, при котором сработал: пауза
-                // длиннее SessionPauseMs — сеанс кончился, следующий ввод начинается
-                // с чистым автодетектом (без этой оговорки лок висит до смены окна)
+                // v1.4.1 (§25.1 п.3): сессионный лок живёт, пока простой меньше 40 с: сначала
+                // проверка простоя (>= 40 с — снять лок), затем часы ввода. F8 (0x77) исключена
+                // безусловно (и при DevLog) — метка в журнале не продлевает сессию
                 if (msg == Native.WM_KEYDOWN && treatAsReal && !IsModifierVk(k.vkCode))
-                {
-                    if (_autoLocked && unchecked(Environment.TickCount - _lastInputTick) >= SessionPauseMs)
-                    {
-                        _autoLocked = false;
-                        _autoLockedWordsTyped = 0;
-                        Log("auto-unlock: session pause " + unchecked(Environment.TickCount - _lastInputTick) + " ms");
-                    }
-                    _lastInputTick = Environment.TickCount;
-                }
+                    NoteRealKeyDownForSession((int)(k.vkCode & 0xFF), Environment.TickCount);
 
                 if (treatAsReal)
                 {
@@ -728,6 +926,10 @@ namespace OpenSwitcher.Core
                 {
                     int svk = (int)(k.vkCode & 0xFF);
                     bool sctrl = (Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
+                    // v1.4.1 (§25.1 п.3, п.5): быстрый ввод в suppress-окне (после отката/замены) тоже
+                    // переводит сессию в Typing; голый Enter снимает лок сразу (TryConvertWord тут не вызывается)
+                    if (!IsModifierVk(k.vkCode))
+                        NoteSessionKey(svk, (Native.GetAsyncKeyState(0x10) & 0x8000) != 0, HeldCmdMods(k), true);
                     // P1-6: Break или Ctrl+Z внутри suppress-окна не должны блокироваться, иначе юзер не может мгновенно откатить
                     if (!IsModifierVk(k.vkCode) && (svk == S.HotUndoVk || (sctrl && svk == 0x5A) || IsUndoHotkey(k)))
                     {
@@ -920,6 +1122,8 @@ namespace OpenSwitcher.Core
                     return false;
                 }
                 _gapBuf.Add(new KeyRec(vk, shift, caps));
+                // v1.4.1 (§25.1 п.3): буква, проглоченная в gap, — тоже набор (Armed → Typing)
+                NoteSessionKey(vk, shift, heldMods, false);
                 return true;
             }
             if (vk == 0x08)
@@ -930,6 +1134,7 @@ namespace OpenSwitcher.Core
                     return false;
                 }
                 _gapBuf.RemoveAt(_gapBuf.Count - 1);
+                NoteSessionKey(vk, shift, heldMods, false);
                 return true;
             }
             FlushGap();
@@ -1159,8 +1364,20 @@ namespace OpenSwitcher.Core
             if (TrySwallowGapKey(vk, shift, caps, heldMods))
                 return false; // глотаем: доставим после применения раскладки
 
-            // ---- дальше — только авто-логика; в исключённых приложениях глушим
-            if (IsExcludedHere()) { _buf.Clear(); return true; }
+            // ---- дальше — только авто-логика; в исключённых приложениях глушим.
+            //      v1.4.1 (§25.1 п.3): набор и Enter во внешнем исключённом приложении (терминал)
+            //      всё равно ведут сессионный лок (HasTyped / снятие голым Enter); в своём UI вне
+            //      песочницы NoteSessionKey ничего не делает
+            if (IsExcludedHere())
+            {
+                NoteSessionKey(vk, shift, heldMods, true);
+                _buf.Clear();
+                return true;
+            }
+
+            // v1.4.1: обычные клавиши набора переводят сессию в Typing; Enter — строго после
+            // TryConvertWord (ниже, HandleEnterForSession)
+            if (vk != 0x0D) NoteSessionKey(vk, shift, heldMods, false);
 
             // ---- v1.4.0 (§24.2): мгновенный Ctrl+Z сразу после автозамены (без промежуточного ввода)
             //      — полный откат движком: текст + исходная раскладка + слово в rejected (Запрет №7);
@@ -1303,10 +1520,10 @@ namespace OpenSwitcher.Core
                     _lastWordHwnd = _fgHwnd;
                 }
                 _lastWordSepVk = 0;
-                if (!modified && S.FixOnEnter)
-                    converted = TryConvertWord(word, 0x0D, false, false);
-                if (!converted && _autoLocked && word.Count > 0)
-                    _autoLockedWordsTyped++;
+                // v1.4.1 (§25.1 п.5): FixOnEnter-проверка последнего слова идёт ПЕРВОЙ (лок ещё
+                // активен и защищает его), снятие лока голым Enter — только ПОСЛЕ неё
+                converted = HandleEnterForSession(word, shift, ctrl || alt || win,
+                    delegate(List<KeyRec> enterWord) { return TryConvertWord(enterWord, 0x0D, false, false); });
                 _prevSingle = null; _boundaryClean = true; _wordTainted = false;
                 _undoTailBroken = true;
                 _autoRejectEligible = false;
@@ -1361,8 +1578,6 @@ namespace OpenSwitcher.Core
                     _lastWordAt = Environment.TickCount;
                     _lastWordHwnd = _fgHwnd; _lastWordSepVk = vk;
                     _lastWordSepShift = shift;
-                    if (!converted && _autoLocked)
-                        _autoLockedWordsTyped++;
                 }
                 else
                 {
@@ -1421,9 +1636,10 @@ namespace OpenSwitcher.Core
                 int msg = wParam.ToInt32();
                 if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN)
                 {
-                // §24.4 п.4: клик по окну трея / системному трею не ломает точку отката
+                // §24.4 п.4: клик по окну трея / системному трею не ломает точку отката;
+                // v1.4.1 (§25.1 п.6): и не снимает сессионный лок ручного выбора языка
                 bool clickOwnUi = false;
-                if (_undoPending)
+                if (_undoPending || _manualSession.Locked)
                 {
                     var ms = (Native.MSLLHOOKSTRUCT)System.Runtime.InteropServices.Marshal.PtrToStructure(
                         lParam, typeof(Native.MSLLHOOKSTRUCT));
@@ -1442,6 +1658,8 @@ namespace OpenSwitcher.Core
                     _keysSinceUndoPoint++;    // клик мог сдвинуть каретку — откат отменяем
                     if (_undoPending) _undoTailBroken = true; // клик ломает откат (контракт)
                 }
+                // внешний клик снимает лок в фазе Typing или после окна пред-ввода 5 с
+                NoteMouseDownForSession(clickOwnUi, Environment.TickCount);
                 }
             }
             return Native.CallNextHookEx(_mouseHook, code, wParam, lParam);
@@ -1469,11 +1687,13 @@ namespace OpenSwitcher.Core
             }
             _autoRejectEligible = false;
             _gapActive = false; _gapBuf.Clear(); // буквы из другого окна не переносим
-            // новое окно — новая сессия ввода: лок снимается
-            _autoLocked = false;
-            _autoLockedWordsTyped = 0;
+            // v1.4.1 (§25.1 п.6): последнее внешнее окно — ДО обновления _lastExternalHwnd
+            IntPtr prevExternalHwnd = _lastExternalHwnd;
             _expectedValid = false;
             UpdateForeground();
+            // свой UI/трей и возврат в то же внешнее окно лок сохраняют; другое внешнее окно —
+            // снимает его в фазе Typing или после окна пред-ввода (Armed < 5 с — сохраняет)
+            NoteForegroundChangeForSession(_fgHwnd != IntPtr.Zero ? _fgHwnd : hwnd, prevExternalHwnd, Environment.TickCount);
             NotifyStateChanged();
         }
 
@@ -1531,11 +1751,7 @@ namespace OpenSwitcher.Core
             }
             LayoutService.SwitchForegroundTo(_fgHwnd, target);
             ExpectLayout(target);
-            if (S.LockAutoAfterManualSwitch)
-            {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
-            }
+            ArmManualLock(); // v1.4.1 (§25.1 п.1): при LockAutoAfterManualSwitch
             // 450 мс никаких авто-конвертаций: пока ОС применяет новую раскладку,
             // движок видит СТАРУЮ и переворачивает свеженабранное в обратную
             // сторону ('ith'->«шер» сразу после тапа на EN) — бой 23:26:01
@@ -1712,6 +1928,10 @@ namespace OpenSwitcher.Core
                       (word != null && word.Count == 1 ? " '" + LayoutService.Render(_fgHkl, word) + "'" : "") + ")";
             if (why != null) { Log("convert skip: " + why); return false; }
 
+            // шаг 3 (§5, v1.4.1): сессионный лок ManualSession — ДО UpdateForeground/IsExcludedHere/
+            // GetLayouts; блокирует все слова сессии (без пробития со 2-го слова и 10-с потолка)
+            if (!CheckManualSessionGate(manual, Environment.TickCount)) return false;
+
             UpdateForeground();
             if (IsExcludedHere()) { Log("convert skip: excluded app"); return false; }
 
@@ -1756,34 +1976,6 @@ namespace OpenSwitcher.Core
                 if (best == null || c.Score > best.Score) best = c;
             }
             if (best == null) { Log("convert skip: no candidate"); return false; }
-
-            // Умный лок после ручного выбора раскладки: первое слово защищено на 100%,
-            // но если на последующих словах юзер забыл переключиться обратно и набрал >= 3 букв
-            // однозначного слова другого языка ('cfqn'->'сайт', 'ghbdtn'->'привет') — снимаем лок.
-            if (!manual && S.LockAutoAfterManualSwitch && _autoLocked)
-            {
-                string lockBestCore = LanguageTables.LettersOnly(best.Text);
-                string lockCurCore = LanguageTables.LettersOnly(cur.Text);
-                bool lockCurSurfaceOk = cur.Lang == 1
-                    ? IsPlausibleEnSurface(cur.Text, lockCurCore)
-                    : (cur.Text == lockCurCore || (cur.Text.StartsWith(lockCurCore, StringComparison.Ordinal) && cur.Text.Length == lockCurCore.Length + 1));
-                bool lockCurInAnyDict = lockCurSurfaceOk && WordDict.Has(lockCurCore, cur.Lang);
-                bool unambiguousForgot = _autoLockedWordsTyped >= 1 &&
-                                         word.Count >= 3 &&
-                                         WordDict.HasCore(lockBestCore, best.Lang) &&
-                                         !lockCurInAnyDict;
-                if (unambiguousForgot)
-                {
-                    _autoLocked = false;
-                    _autoLockedWordsTyped = 0;
-                    Log("auto-unlock: unambiguous wrong-layout word '" + cur.Text + "' -> '" + best.Text + "'");
-                }
-                else
-                {
-                    Log("convert skip: locked (hkl=" + _fgHkl.ToInt64().ToString("X8") + " hwnd=" + _fgHwnd.ToInt64().ToString("X") + ")");
-                    return false;
-                }
-            }
 
             // Кулдаун после ручной правки (до оценки слова)
             // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
@@ -2495,11 +2687,8 @@ namespace OpenSwitcher.Core
         public void ToggleAuto()
         {
             S.Paused = !S.Paused;
-            if (!S.Paused)
-            {
-                _autoLocked = false;
-                _autoLockedWordsTyped = 0;
-            }
+            // v1.4.1 (§25.1 п.2): снятие паузы немедленно сбрасывает сессионный лок
+            if (!S.Paused) _manualSession.Unlock();
             bool paused = S.Paused;
             Defer(delegate
             {
@@ -2584,11 +2773,7 @@ namespace OpenSwitcher.Core
             _gapActive = true; _gapHkl = _undoHkl; _gapBuf.Clear();
             _gapDeadline = Environment.TickCount + 550;
             ArmGapFlushTimer();
-            if (S.LockAutoAfterManualSwitch)
-            {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
-            }
+            ArmManualLock(); // v1.4.1 (§25.1 п.1): при LockAutoAfterManualSwitch
             // §24.2: ReleaseModifiers отпустил Ctrl логически — возвращаем удержанный физически,
             // иначе следующее Z при зажатом Ctrl впечатается голой 'z'/'я'
             if (restoreHeldCtrl && S.InputMode == 0 && (_physLCtrlDown || _physRCtrlDown))
@@ -3117,11 +3302,7 @@ namespace OpenSwitcher.Core
                 _gapDeadline = Environment.TickCount + 550;
                 ArmGapFlushTimer();
             }
-            if (S.LockAutoAfterManualSwitch)
-            {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
-            }
+            ArmManualLock(); // v1.4.1 (§25.1 п.1): при LockAutoAfterManualSwitch
 
             // P0-5: восстанавливаем ИСХОДНЫЙ _selBaseline, а не text (выделенное слово)!
             if (S.RestoreClipboard && _selBaseline != null) ScheduleClipboardRestore(_selBaseline);
@@ -3186,11 +3367,7 @@ namespace OpenSwitcher.Core
             string name = LanguageTables.LangOf(sample) == 0 ? "РУС" : "ENG";
             LayoutService.SwitchForegroundTo(_fgHwnd, other);
             ExpectLayout(other);
-            if (S.LockAutoAfterManualSwitch)
-            {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
-            }
+            ArmManualLock(); // v1.4.1 (§25.1 п.1): при LockAutoAfterManualSwitch
             // компенсация лага: буквы в просвете доставим в целевой раскладке
             _gapActive = true; _gapHkl = other; _gapBuf.Clear();
             _gapDeadline = Environment.TickCount + 800;
@@ -3248,7 +3425,12 @@ namespace OpenSwitcher.Core
         /// <summary>Основной ключ (имя процесса с .exe) последнего внешнего окна.</summary>
         public string LastExternalAppName
         {
-            get { return string.IsNullOrEmpty(_lastExternalProc) ? (_fgProc ?? "") : _lastExternalProc; }
+            get
+            {
+                if (!string.IsNullOrEmpty(_lastExternalProc)) return _lastExternalProc;
+                // v1.4.1 (§25.1 п.7): до первого внешнего окна не показываем собственный процесс
+                return IsOwnOrTrayHwnd(_fgHwnd) ? "" : (_fgProc ?? "");
+            }
         }
 
         private static string NormalizeAppKey(string s)
@@ -3433,11 +3615,7 @@ namespace OpenSwitcher.Core
             LayoutService.SwitchForegroundTo(hwnd, target);
             if (hwnd == _fgHwnd) ExpectLayout(target);
             _noFlipUntil = Environment.TickCount + 450;
-            if (S.LockAutoAfterManualSwitch)
-            {
-                _autoLocked = true;
-                _autoLockedWordsTyped = 0;
-            }
+            ArmManualLock(); // v1.4.1 (§25.1 п.1): при LockAutoAfterManualSwitch
             NotifyStateChanged();
             RunAfter(80, delegate { NotifyStateChanged(); });
         }

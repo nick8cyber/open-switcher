@@ -35,7 +35,7 @@ namespace OpenSwitcher.Core
         public int HotEnMods = 0;
         public int HotAutoToggleVk = 0;            // пауза автоперевода — по умолчанию НЕ назначена
         public int HotAutoToggleMods = 0;
-        public bool LockAutoAfterManualSwitch = false; // ручной выбор раскладки отключает автодетект до новой сессии
+        public bool LockAutoAfterManualSwitch = true; // v1.4.1: ручной выбор языка — сессионный лок ManualSession (до Enter/смены поля/паузы 40 с)
         public bool DoubleShiftSwitch = true;      // двойной Shift = отмена последней замены (как в Caramba)
         public int InputMode = 0;                  // 0 = SendInput (по умолчанию), 1 = сообщения окна (обход HIPS)
 
@@ -55,7 +55,7 @@ namespace OpenSwitcher.Core
         public const string DefaultExclusions = "wt.exe,windowsterminal.exe,powershell.exe,pwsh.exe,cmd.exe,mintty.exe,alacritty.exe,wezterm-gui.exe,bitwarden.exe,1password.exe,keepass.exe,keepassxc.exe,cs2.exe,csgo.exe,dota2.exe,valorant-win64-shipping.exe,valorant.exe,fortniteclient-win64-shipping.exe,tslgame.exe,r5apex.exe,gta5.exe,gta5_enhanced.exe,rdr2.exe,rust.exe,escapefromtarkov.exe,overwatch.exe,call of duty.exe,modernwarfare.exe,league of legends.exe,rocketleague.exe,hl2.exe,hl.exe,wow.exe,aces.exe,wot.exe,worldoftanks.exe,genshinimpact.exe,yuanshen.exe,starrail.exe,bf2042.exe,bf6.exe,marvelrivals.exe,thefinals.exe,deadlock.exe";
         public string Exclusions = DefaultExclusions; // терминалы, менеджеры паролей и игры
         public int ThemeMode = 0; // 0 системная / 1 светлая / 2 тёмная
-        public int DefaultsV = 10; // версия дефолтов (10 = санитизация accepted.txt; 9 = SendInput дефолт; 8 = очистка PasteConvertApps)
+        public int DefaultsV = 11; // версия дефолтов (11 = LockAutoAfterManualSwitch вкл.; 10 = санитизация accepted.txt; 9 = SendInput дефолт; 8 = очистка PasteConvertApps)
     }
 
     public static class SettingsStore
@@ -91,12 +91,12 @@ namespace OpenSwitcher.Core
                 }
             }
             catch (Exception) { }
-            // чистая установка: дефолты конструктора уже актуальны (DefaultsV = 10),
+            // чистая установка: дефолты конструктора уже актуальны (DefaultsV = 11),
             // сохраняем их один раз и НЕ прогоняем через старые миграции
             if (!fileExists)
             {
                 // settings.ini нет, но accepted.txt есть (апгрейд без сохранённых настроек):
-                // однократная санитизация (миграция DefaultsV 10), Save фиксирует DefaultsV=10
+                // однократная санитизация (миграция DefaultsV 10), Save фиксирует актуальную DefaultsV=11
                 if (File.Exists(Path.Combine(Dir, "accepted.txt")))
                     Engine.SanitizeAcceptedFile(s.MinWordLen, s.Sensitivity);
                 Save(s);
@@ -196,6 +196,13 @@ namespace OpenSwitcher.Core
                 // с фактическими MinWordLen/Sensitivity пользователя (SPEC §12)
                 Engine.SanitizeAcceptedFile(s.MinWordLen, s.Sensitivity);
                 s.DefaultsV = 10;
+                Save(s);
+            }
+            // v11 (1.4.1, SPEC §6.3, §25): сессионный лок ManualSession снова включён по умолчанию
+            if (s.DefaultsV < 11)
+            {
+                s.LockAutoAfterManualSwitch = true;
+                s.DefaultsV = 11;
                 Save(s);
             }
             return s;

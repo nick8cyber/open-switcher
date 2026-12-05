@@ -484,6 +484,8 @@ namespace OpenSwitcher
             // v1.4.0 §24.1 / §24.4 / §24.6 п.1: словари P0-A и изолированный UI API Engine
             fails += RunP0aDictChecks(sb);
             fails += RunUiApiChecks(sb);
+            // v1.4.1 §25.2 п.3: сессионный лок ManualSession (40 с) и миграция DefaultsV 11
+            fails += RunManualSessionChecks(sb);
 
             sb.AppendLine(fails == 0 ? "ALL TESTS PASSED" : fails + " TEST(S) FAILED");
             try
@@ -665,6 +667,317 @@ namespace OpenSwitcher
             Check(checks, "ui-api: OverrideDir = null и временный каталог удалён",
                   SettingsStore.OverrideDir == null && !Directory.Exists(tmpDir));
             return Report(sb, "ui-api", checks);
+        }
+
+        /// <summary>Сложение тиков с переполнением (паритет Environment.TickCount).</summary>
+        private static int Tick(int baseTick, int deltaMs)
+        {
+            return unchecked(baseTick + deltaMs);
+        }
+
+        /// <summary>v1.4.1 §25.2 п.3: детерминированные проверки ManualSession — явный nowTick
+        /// (без Thread.Sleep), база времени у границы переполнения TickCount. Engine — строго во
+        /// временном OverrideDir, заданном ДО конструктора; FlushDeferred + Dispose до удаления
+        /// каталога, прежний OverrideDir восстанавливается в finally.</summary>
+        private static int RunManualSessionChecks(StringBuilder sb)
+        {
+            var checks = new List<KeyValuePair<string, bool>>();
+            string prevOverride = SettingsStore.OverrideDir;
+            string tmpDir = Path.Combine(Path.GetTempPath(), "os_selftest_ms_" + Guid.NewGuid().ToString("N"));
+            Engine engine = null;
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                SettingsStore.OverrideDir = tmpDir;
+                string iniFile = Path.Combine(tmpDir, "settings.ini");
+
+                var st = new Settings();
+                st.Exclusions = "windowsterminal.exe";
+                engine = new Engine(st, false, false);
+                engine.UiFormHandle = new IntPtr(0x7E57A001);
+                engine.SandboxHandle = new IntPtr(0x7E57A003);
+                ManualSession ms = engine.ManualSessionState;
+                IntPtr extA = new IntPtr(0x7E57B001);
+                IntPtr extB = new IntPtr(0x7E57B003);
+                int t0 = int.MaxValue - 20000; // интервалы пересекают переполнение TickCount
+
+                Check(checks, "константы 40000/5000, дефолт LockAutoAfterManualSwitch=1, DefaultsV=11",
+                      ManualSession.SessionPauseMs == 40000 && ManualSession.PreInputGraceMs == 5000
+                      && st.LockAutoAfterManualSwitch && st.DefaultsV == 11 && !ms.Locked);
+
+                engine.SetExternalForegroundForTesting(extA, "telegram.exe");
+
+                // (1) взведение после долгого простоя обновляет часы ввода — первая буква лок не снимает
+                engine.NoteRealKeyDownForSession(0x41, t0);
+                int tArm1 = Tick(t0, 100000);
+                engine.ArmManualLock(tArm1);
+                bool armClocks = ms.Locked && !ms.HasTyped && ms.ArmedTick == tArm1 && ms.LastInputTick == tArm1;
+                engine.NoteRealKeyDownForSession(0x47, Tick(tArm1, 300));
+                engine.NoteSessionKey(0x47, false, false, false);
+                Check(checks, "(1) взведение после простоя >40 с: часы ввода = момент взведения, первая буква лок держит",
+                      armClocks && ms.Locked && ms.HasTyped && ms.LastInputTick == Tick(tArm1, 300));
+
+                // (2) несколько слов подряд (и спустя >10 с от взведения) блокируются воротами шага 3
+                int tArm2 = Tick(t0, 200000);
+                engine.ArmManualLock(tArm2);
+                string[] sessionWords = { "ghbdtn", "vbh", "ntcn" };
+                int tWord = tArm2;
+                bool allBlocked = true;
+                foreach (string sw in sessionWords)
+                {
+                    for (int ci = 0; ci <= sw.Length; ci++) // буквы + пробел
+                    {
+                        tWord = Tick(tWord, 1500);
+                        engine.NoteRealKeyDownForSession(ci < sw.Length ? 0x41 : 0x20, tWord);
+                        engine.NoteSessionKey(ci < sw.Length ? 0x41 : 0x20, false, false, false);
+                    }
+                    if (engine.CheckManualSessionGate(false, tWord)) allBlocked = false;
+                }
+                string mapped1, mapped2;
+                Engine.WordDecision dPrivet = Evaluate("ghbdtn", false, 0x20, false, false, out mapped1);
+                Engine.WordDecision dTest = Evaluate("ntcn", false, 0x20, false, false, out mapped2);
+                bool evalWouldConvert = dPrivet != null && dPrivet.Convert && dTest != null && dTest.Convert;
+                Check(checks, "(2) 'ghbdtn','vbh','ntcn' подряд заблокированы (и спустя " +
+                      unchecked(tWord - tArm2) / 1000 + " с > 10 с от взведения), EvaluateWord их конвертирует",
+                      allBlocked && ms.Locked && unchecked(tWord - tArm2) > 10000 && evalWouldConvert);
+                Check(checks, "(2) manual: true ворота не блокируют, лок остаётся",
+                      engine.CheckManualSessionGate(true, Tick(tWord, 100)) && ms.Locked);
+
+                // (3) пауза 35 с держит лок, 40 с снимает; F8 и модификаторы таймер не продлевают
+                int tArm3 = Tick(t0, 300000);
+                engine.ArmManualLock(tArm3);
+                engine.NoteRealKeyDownForSession(0x41, Tick(tArm3, 1000));
+                bool keep35 = !engine.CheckManualSessionGate(false, Tick(tArm3, 36000)) && ms.Locked;
+                bool keep39 = !engine.CheckManualSessionGate(false, Tick(tArm3, 40999)) && ms.Locked;
+                bool off40 = engine.CheckManualSessionGate(false, Tick(tArm3, 41000)) && !ms.Locked;
+                Check(checks, "(3) ворота: пауза 35 с держит лок, 40.0 с снимает и пропускает слово",
+                      keep35 && keep39 && off40);
+
+                int tArm4 = Tick(t0, 400000);
+                engine.ArmManualLock(tArm4);
+                engine.NoteRealKeyDownForSession(0x77, Tick(tArm4, 30000)); // F8
+                engine.NoteRealKeyDownForSession(0xA0, Tick(tArm4, 31000)); // левый Shift
+                bool f8NoClock = ms.LastInputTick == tArm4 && ms.Locked;
+                bool f8Gate = engine.CheckManualSessionGate(false, Tick(tArm4, 40000)) && !ms.Locked;
+                Check(checks, "(3) F8 и модификаторы не продлевают таймер 40 с", f8NoClock && f8Gate);
+
+                int tArm5 = Tick(t0, 500000);
+                engine.ArmManualLock(tArm5);
+                engine.NoteRealKeyDownForSession(0x41, Tick(tArm5, 39999));
+                bool keyKeep = ms.Locked;
+                engine.NoteRealKeyDownForSession(0x41, Tick(tArm5, 79999));
+                bool keyOff = !ms.Locked && ms.LastInputTick == Tick(tArm5, 79999);
+                Check(checks, "(3) keydown после простоя >= 40 с снимает лок, < 40 с — держит", keyKeep && keyOff);
+
+                // (4) Armed vs Typing: клик мышью
+                int tM = Tick(t0, 600000);
+                engine.ArmManualLock(tM);
+                engine.NoteMouseDownForSession(false, Tick(tM, 1000));
+                bool mArmedKeep = ms.Locked;
+                engine.NoteMouseDownForSession(false, Tick(tM, 5000));
+                bool mArmedOff = !ms.Locked;
+                engine.ArmManualLock(tM);
+                engine.NoteSessionKey(0x41, false, false, false);
+                engine.NoteMouseDownForSession(true, Tick(tM, 100));
+                bool mOwnKeep = ms.Locked;
+                engine.NoteMouseDownForSession(false, Tick(tM, 200));
+                bool mTypingOff = !ms.Locked;
+                Check(checks, "(4) клик: Armed < 5 с держит, >= 5 с снимает; свой UI держит, Typing — снимает",
+                      mArmedKeep && mArmedOff && mOwnKeep && mTypingOff);
+
+                // (4) смена окна: Armed/Typing, свой UI, возврат в то же внешнее окно
+                int tW = Tick(t0, 700000);
+                engine.SetExternalForegroundForTesting(extB, "notepad.exe");
+                engine.ArmManualLock(tW);
+                engine.NoteForegroundChangeForSession(extB, extA, Tick(tW, 1000));
+                bool wArmedKeep = ms.Locked;
+                engine.NoteForegroundChangeForSession(extB, extA, Tick(tW, 5000));
+                bool wArmedOff = !ms.Locked;
+                engine.SetExternalForegroundForTesting(extA, "telegram.exe");
+                engine.ArmManualLock(tW);
+                engine.NoteSessionKey(0x41, false, false, false);
+                engine.NoteForegroundChangeForSession(engine.UiFormHandle, extA, Tick(tW, 100));
+                bool wOwnKeep = ms.Locked;
+                engine.NoteForegroundChangeForSession(extA, extA, Tick(tW, 200));
+                bool wReturnKeep = ms.Locked;
+                engine.SetExternalForegroundForTesting(extB, "notepad.exe");
+                engine.NoteForegroundChangeForSession(extB, extA, Tick(tW, 300));
+                bool wTypingOff = !ms.Locked;
+                Check(checks, "(4) смена окна: Armed < 5 с держит, >= 5 с снимает; свой UI и возврат в то же окно держат, Typing — снимает",
+                      wArmedKeep && wArmedOff && wOwnKeep && wReturnKeep && wTypingOff);
+
+                // (4) стрелки/навигация/Esc/Tab/F-клавиши и Ctrl+буква — не набор; Backspace и Shift-знак — набор
+                int tN = Tick(t0, 800000);
+                engine.ArmManualLock(tN);
+                int[] navKeys = { 0x25, 0x26, 0x27, 0x28, 0x21, 0x22, 0x24, 0x23, 0x1B, 0x09, 0x74 };
+                int tNav = tN;
+                foreach (int nk in navKeys)
+                {
+                    tNav = Tick(tNav, 300);
+                    engine.NoteRealKeyDownForSession(nk, tNav);
+                    engine.NoteSessionKey(nk, false, false, false);
+                }
+                engine.NoteSessionKey(0x41, false, true, false); // Ctrl+A
+                bool navKeep = ms.Locked && !ms.HasTyped;
+                engine.NoteSessionKey(0x08, false, false, false);
+                bool bsTyped = ms.Locked && ms.HasTyped;
+                engine.ArmManualLock(tN);
+                engine.NoteSessionKey(0x31, true, false, false); // Shift+1 = '!'
+                bool sepTyped = ms.HasTyped;
+                Check(checks, "(4) стрелки/навигация/Esc/Tab/F5/Ctrl+A лок держат без HasTyped; Backspace и '!' — Typing",
+                      navKeep && bsTyped && sepTyped);
+
+                // (4) внешнее исключённое приложение: набор → Typing, голый Enter снимает лок
+                int tE = Tick(t0, 900000);
+                engine.SetExternalForegroundForTesting(extA, "windowsterminal.exe");
+                bool exclHere = engine.IsExcludedHereForTesting() && !engine.IsInOwnUiOutsideSandbox();
+                engine.ArmManualLock(tE);
+                engine.NoteSessionKey(0x4C, false, false, true);
+                bool exTyped = ms.Locked && ms.HasTyped;
+                engine.NoteSessionKey(0x0D, false, false, true);
+                bool exEnterOff = !ms.Locked;
+                Check(checks, "(4) исключённое приложение: набор переводит в Typing, голый Enter снимает лок",
+                      exclHere && exTyped && exEnterOff);
+
+                // (4) свой UI вне песочницы: набор и Enter пропускаются (лок внешнего окна цел)
+                engine.ArmManualLock(tE);
+                engine.SetOwnForegroundForTesting("openswitcher.exe", false);
+                bool ownOutside = engine.IsInOwnUiOutsideSandbox() && engine.IsExcludedHereForTesting();
+                engine.NoteSessionKey(0x4C, false, false, true);
+                bool ownNoTyped = ms.Locked && !ms.HasTyped;
+                ms.HasTyped = true;
+                engine.NoteSessionKey(0x0D, false, false, true);
+                bool ownEnterKeep = ms.Locked;
+                engine.ArmManualLock(tE);
+                engine.SetOwnForegroundForTesting("openswitcher.exe", true);
+                bool inSandbox = !engine.IsInOwnUiOutsideSandbox() && !engine.IsExcludedHereForTesting();
+                engine.NoteSessionKey(0x4C, false, false, false);
+                bool sandboxTyped = ms.Locked && ms.HasTyped;
+                Check(checks, "(4) свой UI вне песочницы: набор и Enter не трогают лок; в песочнице набор — Typing",
+                      ownOutside && ownNoTyped && ownEnterKeep && inSandbox && sandboxTyped);
+
+                // (4) Enter: снятие лока строго ПОСЛЕ ворот CheckManualSessionGate / TryConvertWord (FixOnEnter)
+                int tH = Tick(t0, 1000000);
+                engine.SetExternalForegroundForTesting(extB, "notepad.exe");
+                engine.S.FixOnEnter = true;
+                engine.ArmManualLock(tH);
+                engine.NoteSessionKey(0x41, false, false, false);
+                bool convertCalled = false;
+                bool lockedAtConvert = false;
+                bool typedAtConvert = false;
+                bool gateAtConvert = true;
+                Engine gateEngine = engine;
+                ManualSession gateMs = ms;
+                bool enterConverted = engine.HandleEnterForSession(BuildKeys("ghbdtn", false), false, false,
+                    delegate(List<KeyRec> enterWord)
+                    {
+                        convertCalled = enterWord != null && enterWord.Count == 6;
+                        lockedAtConvert = gateMs.Locked;
+                        typedAtConvert = gateMs.HasTyped;
+                        gateAtConvert = gateEngine.CheckManualSessionGate(false, Tick(tH, 2000));
+                        return gateAtConvert;
+                    });
+                Check(checks, "(4) голый Enter: FixOnEnter-ворота видят активный лок (слово не перевёрнуто), лок снят ПОСЛЕ",
+                      convertCalled && lockedAtConvert && typedAtConvert && !gateAtConvert && !enterConverted && !ms.Locked);
+
+                engine.ArmManualLock(tH);
+                bool shiftConvertCalled = false;
+                engine.HandleEnterForSession(BuildKeys("ghbdtn", false), true, false,
+                    delegate(List<KeyRec> shiftWord) { shiftConvertCalled = true; return false; });
+                bool shiftEnterKeep = !shiftConvertCalled && ms.Locked && ms.HasTyped;
+                engine.HandleEnterForSession(BuildKeys("ghbdtn", false), false, true,
+                    delegate(List<KeyRec> ctrlWord) { return false; });
+                bool ctrlEnterKeep = ms.Locked;
+                Check(checks, "(4) Shift+Enter держит лок и переводит в Typing; Ctrl+Enter лок не трогает",
+                      shiftEnterKeep && ctrlEnterKeep);
+
+                engine.ArmManualLock(tH);
+                engine.HandleEnterForSession(new List<KeyRec>(), false, false,
+                    delegate(List<KeyRec> armedWord) { return false; });
+                bool armedEnterKeep = ms.Locked && !ms.HasTyped;
+                engine.S.FixOnEnter = false;
+                bool noFixCalled = false;
+                engine.NoteSessionKey(0x41, false, false, false);
+                engine.HandleEnterForSession(BuildKeys("ghbdtn", false), false, false,
+                    delegate(List<KeyRec> noFixWord) { noFixCalled = true; return false; });
+                bool noFixOff = !noFixCalled && !ms.Locked;
+                engine.S.FixOnEnter = true;
+                Check(checks, "(4) голый Enter в фазе Armed лок держит; при FixOnEnter=0 снимает без проверки слова",
+                      armedEnterKeep && noFixOff);
+
+                // (4) Apply с выключенной настройкой и снятие паузы ToggleAuto немедленно сбрасывают лок
+                int tS = Tick(t0, 1100000);
+                engine.ArmManualLock(tS);
+                engine.NoteSessionKey(0x41, false, false, false);
+                engine.S.LockAutoAfterManualSwitch = false;
+                engine.Apply(engine.S);
+                bool applyOff = !ms.Locked && !ms.HasTyped;
+                engine.ArmManualLock(tS);
+                bool armDisabled = !ms.Locked;
+                engine.S.LockAutoAfterManualSwitch = true;
+                engine.Apply(engine.S);
+                engine.ArmManualLock(tS);
+                bool applyOnKeep = ms.Locked;
+                Check(checks, "(4) Apply(LockAutoAfterManualSwitch=0) сбрасывает лок и не взводит; =1 не трогает",
+                      applyOff && armDisabled && applyOnKeep);
+
+                engine.S.Paused = true;
+                engine.ArmManualLock(tS);
+                bool pausedLocked = ms.Locked;
+                engine.ToggleAuto();
+                bool unpausedOff = !engine.S.Paused && !ms.Locked;
+                engine.FlushDeferred();
+                Check(checks, "(4) ToggleAuto: снятие паузы сбрасывает лок, settings.ini во временном каталоге",
+                      pausedLocked && unpausedOff && ReadLines(iniFile).Contains("Paused=0"));
+
+                // (5) миграция DefaultsV=10, LockAutoAfterManualSwitch=0 → 11 / 1 (изолированный каталог)
+                File.WriteAllText(iniFile, "DefaultsV=10\r\nLockAutoAfterManualSwitch=0\r\n");
+                Settings migrated = SettingsStore.Load();
+                List<string> iniMigrated = ReadLines(iniFile);
+                Check(checks, "(5) миграция DefaultsV=10 + Lock=0 → DefaultsV=11 + Lock=1 (сохранено в settings.ini)",
+                      migrated.DefaultsV == 11 && migrated.LockAutoAfterManualSwitch
+                      && iniMigrated.Contains("DefaultsV=11") && iniMigrated.Contains("LockAutoAfterManualSwitch=1"));
+                File.WriteAllText(iniFile, "DefaultsV=11\r\nLockAutoAfterManualSwitch=0\r\n");
+                Settings kept = SettingsStore.Load();
+                Check(checks, "(5) DefaultsV=11: выбор пользователя Lock=0 сохраняется (миграция однократная)",
+                      kept.DefaultsV == 11 && !kept.LockAutoAfterManualSwitch);
+                string cleanDir = Path.Combine(tmpDir, "clean");
+                Directory.CreateDirectory(cleanDir);
+                SettingsStore.OverrideDir = cleanDir;
+                Settings fresh = SettingsStore.Load();
+                SettingsStore.OverrideDir = tmpDir;
+                Check(checks, "(5) чистая установка: DefaultsV=11, Lock=1, settings.ini создан",
+                      fresh.DefaultsV == 11 && fresh.LockAutoAfterManualSwitch
+                      && File.Exists(Path.Combine(cleanDir, "settings.ini")));
+
+                // (5) LastExternalAppName: своё окно с непустым _fgProc → "", внешнее → его процесс
+                engine.SetOwnForegroundForTesting("openswitcher.exe", false);
+                bool ownName = engine.LastExternalAppName == "";
+                engine.SetExternalForegroundForTesting(extB, "notepad.exe");
+                bool extName = engine.LastExternalAppName == "notepad.exe";
+                Check(checks, "(5) LastExternalAppName: своё окно ('openswitcher.exe') → \"\", внешнее → 'notepad.exe'",
+                      ownName && extName);
+
+                engine.FlushDeferred();
+                engine.Dispose();
+                engine = null;
+            }
+            catch (Exception ex)
+            {
+                Check(checks, "исключение " + ex.GetType().Name + ": " + ex.Message, false);
+            }
+            finally
+            {
+                if (engine != null)
+                {
+                    try { engine.FlushDeferred(); engine.Dispose(); } catch (Exception) { }
+                }
+                SettingsStore.OverrideDir = prevOverride;
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch (Exception) { }
+            }
+            Check(checks, "OverrideDir восстановлен и временный каталог удалён",
+                  SettingsStore.OverrideDir == prevOverride && !Directory.Exists(tmpDir));
+            return Report(sb, "manual-session", checks);
         }
 
         private static List<string> ReadLines(string path)
