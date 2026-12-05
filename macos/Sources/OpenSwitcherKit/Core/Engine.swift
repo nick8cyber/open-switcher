@@ -31,6 +31,65 @@ public struct LastConversion: Equatable {
     }
 }
 
+/// v1.4.1 (§6.3, §25.1): сессионный лок автопереключения после ручного выбора языка.
+/// Чистая конечная машина с явным временем `now` (детерминированный SelfTest без `sleep`).
+/// Внутри `Engine` живёт только на потоке тапа (или inline при `installHooks == false`).
+/// - `Armed` (`!hasTyped`): в окне `preInputGraceSec` клик и смена окна/поля лок сохраняют;
+/// - `Typing` (`hasTyped`): лок держится до голого `Enter`, внешнего клика/смены поля
+///   или простоя `manualSessionIdleSec` от последней не-модификаторной клавиши.
+public struct ManualSession: Equatable {
+    /// Скользящий порог простоя сессии (с) от последнего реального не-модификаторного `keyDown`.
+    public static let manualSessionIdleSec: TimeInterval = 40.0
+    /// Окно пред-ввода фазы `Armed` (с).
+    public static let preInputGraceSec: TimeInterval = 5.0
+    /// Однострочные роли AX: голый `Enter` в них — отправка/подтверждение поля.
+    public static let singleLineRoles: Set<String> = ["AXTextField", "AXSearchField", "AXComboBox"]
+
+    public var locked = false
+    public var armedAt: TimeInterval = 0
+    public var lastInputAt: TimeInterval = 0
+    public var hasTyped = false
+    /// Поколение взведения: отложенная AX-проверка после `Enter` действует только в своём поколении.
+    public var generation: UInt64 = 0
+
+    public init() {}
+
+    /// Взведение (`lockAutoSwitch()`): часы ввода обновляются вместе с `armedAt`.
+    public mutating func arm(now: TimeInterval) {
+        locked = true
+        armedAt = now
+        lastInputAt = now
+        hasTyped = false
+        generation &+= 1
+    }
+
+    /// Снятие лока (простой, `Enter`, клик, смена поля, настройка, снятие паузы).
+    public mutating func reset() {
+        locked = false
+        hasTyped = false
+    }
+
+    /// Истёк ли порог простоя сессии к моменту `now`.
+    public func isIdleExpired(now: TimeInterval) -> Bool {
+        locked && (now - max(lastInputAt, armedAt)) >= ManualSession.manualSessionIdleSec
+    }
+
+    /// Нужно ли снять лок при внешнем клике / переходе в другое окно или поле в момент `at`:
+    /// в `Typing` — всегда, в `Armed` — только по истечении окна пред-ввода.
+    public func shouldUnlockOnExternalTransition(at: TimeInterval) -> Bool {
+        locked && (hasTyped || (at - armedAt) >= ManualSession.preInputGraceSec)
+    }
+
+    /// Решение после голого `Enter` по AX-снимку фокусного поля (через 80 мс):
+    /// `nil`, пустой текст или однострочная роль — отправка (снять лок);
+    /// непустой многострочный редактор (`AXTextArea` / `AXWebArea`) — новый абзац (сохранить).
+    public static func shouldUnlockAfterEnter(fieldInfo info: (text: String, role: String)?) -> Bool {
+        guard let info = info else { return true }
+        if info.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return singleLineRoles.contains(info.role)
+    }
+}
+
 /// Сердце программы: неблокирующий `CGEventTap`, буфер слова, детект неверной
 /// раскладки, конвейерная инжекция исправлений (`injectorQueue`), самообучение
 /// и безопасный откат автозамен.
@@ -101,12 +160,13 @@ public final class Engine {
     private var optTapDownAt: TimeInterval = 0
     private var shiftPairClean = false
 
-    // лок автодетекта после ручного выбора языка
-    private var autoLocked = false
-    private var autoLockedAt: TimeInterval = 0
-    private var autoLockedLang = -1        // язык, выбранный вручную (0 = RU, 1 = EN, -1 = неизвестен)
-    private var autoLockedWordsTyped = 0   // сколько слов уже набрано после ручного переключения
+    /// v1.4.1 (§25.1): сессионный лок после ручного выбора языка. Только поток тапа
+    /// (или inline без тапа); SelfTest читает напрямую.
+    private(set) var manualSession = ManualSession()
+    /// Поколение, для которого на macOS запланирована отложенная AX-проверка `Enter` (SelfTest).
+    private(set) var pendingEnterCheckGen: UInt64?
 
+    /// Время последнего реального не-модификаторного `keyDown` (синхронно с `manualSession.lastInputAt`).
     private var lastInputAt: TimeInterval = 0
     private var lastLetterAt: TimeInterval = 0
     private var lastSpaceTextTick: TimeInterval = 0
@@ -280,6 +340,10 @@ public final class Engine {
         _s = settings
         _exclusionList = parsed
         stateLock.unlock()
+        // §25.1 п.2: выключение настройки немедленно снимает лок — строго на потоке тапа (ADR-005)
+        if !settings.lockAutoAfterManualSwitch {
+            performOnTapThread { [weak self] in self?.unlockManualSession("setting disabled") }
+        }
         if Thread.isMainThread {
             onSettingsApplied?()
         } else {
@@ -437,17 +501,18 @@ public final class Engine {
 
     public var currentAppName: String { fgProc }
     /// Основной ключ внешнего приложения для `exclusions` (как в `isExcludedHere`).
+    /// v1.4.1 (§25.1 п.7): до первого внешнего окна собственный процесс не показывается.
     public var lastExternalAppName: String {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return _lastExternalProc.isEmpty ? _fgProc : _lastExternalProc
+        return _lastExternalProc.isEmpty ? (_fgIsOwnApp ? "" : _fgProc) : _lastExternalProc
     }
     /// Человеческое имя (`localizedName` без `.app`) для карточки поповера.
     public var lastExternalAppDisplayName: String {
         stateLock.lock()
         defer { stateLock.unlock() }
         if !_lastExternalDisplayName.isEmpty { return _lastExternalDisplayName }
-        return _lastExternalProc.isEmpty ? _fgProc : _lastExternalProc
+        return _lastExternalProc.isEmpty ? (_fgIsOwnApp ? "" : _fgProc) : _lastExternalProc
     }
     /// Имя исполняемого файла без `.app` в нижнем регистре.
     public var lastExternalAppExec: String {
@@ -679,38 +744,55 @@ public final class Engine {
     private let resetLock = NSLock()
     private var pendingResetFlag = false
     private var pendingResetPreserveUndo = false
+    private var pendingResetPreserveManualLock = false
+    /// Момент самого позднего ВНЕШНЕГО перехода (`preserveManualLock == false`) до дренажа.
+    private var pendingResetAt: TimeInterval = 0
 
     /// `preserveUndo == true` (переход в свой UI / возврат фокуса в приложение отката):
     /// чистим буфер и ретро-кандидата, но сохраняем точку отката. Несколько запросов
     /// до дренажа объединяются через `&&`: цепочка `A -> B (false) -> поповер (true)`
     /// без HID-событий всё равно сбрасывает откат (§24.4 п.4).
-    private func requestSessionReset(preserveUndo: Bool = false) {
+    /// v1.4.1 (§25.1 п.6): `preserveManualLock` объединяется так же (`&&`), а для внешних
+    /// переходов хранится `max` временной метки `at` — фаза `Armed` (< 5 с) в дренаже
+    /// оценивается от реального момента смены фокуса, а не от следующего нажатия.
+    func requestSessionReset(preserveUndo: Bool = false, preserveManualLock: Bool = false,
+                             at: TimeInterval = Engine.ms()) {
         resetLock.lock()
         if pendingResetFlag {
             pendingResetPreserveUndo = pendingResetPreserveUndo && preserveUndo
+            pendingResetPreserveManualLock = pendingResetPreserveManualLock && preserveManualLock
         } else {
             pendingResetFlag = true
             pendingResetPreserveUndo = preserveUndo
+            pendingResetPreserveManualLock = preserveManualLock
+            pendingResetAt = 0
+        }
+        if !preserveManualLock {
+            pendingResetAt = max(pendingResetAt, at)
         }
         resetLock.unlock()
     }
 
-    private func consumeSessionReset() -> (pending: Bool, preserveUndo: Bool) {
+    private func consumeSessionReset() -> (pending: Bool, preserveUndo: Bool, preserveManualLock: Bool, at: TimeInterval) {
         resetLock.lock()
         defer { resetLock.unlock() }
         if pendingResetFlag {
             pendingResetFlag = false
-            let preserve = pendingResetPreserveUndo
+            let r = (true, pendingResetPreserveUndo, pendingResetPreserveManualLock, pendingResetAt)
             pendingResetPreserveUndo = false
-            return (true, preserve)
+            pendingResetPreserveManualLock = false
+            pendingResetAt = 0
+            return r
         }
-        return (false, false)
+        return (false, false, false, 0)
     }
 
     /// Только на потоке тапа (или inline без тапа).
-    private func drainSessionReset() {
+    func drainSessionReset() {
         let r = consumeSessionReset()
-        if r.pending { resetSession(preserveUndo: r.preserveUndo) }
+        if r.pending {
+            resetSession(preserveUndo: r.preserveUndo, preserveManualLock: r.preserveManualLock, at: r.at)
+        }
     }
 
     private func setUndoAppPid(_ pid: pid_t) {
@@ -725,7 +807,8 @@ public final class Engine {
         return _undoAppPid
     }
 
-    private func resetSession(preserveUndo: Bool = false) {
+    private func resetSession(preserveUndo: Bool = false, preserveManualLock: Bool = true,
+                              at: TimeInterval = 0) {
         if buf.count > 0 { lastWord = buf.snapshot() }
         lastWordSepKey = 0
         lastWordApp = 0
@@ -743,10 +826,10 @@ public final class Engine {
         }
         gapActive = false
         gapLayout = nil
-        if !(autoLocked && Engine.ms() - autoLockedAt < 10) {
-            autoLocked = false
-            autoLockedLang = -1
-            autoLockedWordsTyped = 0
+        // §25.1 п.6: внешний переход снимает лок в `Typing` или по истечении окна пред-ввода;
+        // свой UI и возврат в то же внешнее окно (`preserveManualLock`) лок сохраняют
+        if !preserveManualLock && manualSession.shouldUnlockOnExternalTransition(at: at) {
+            unlockManualSession("focus changed")
         }
         expectedLayoutID = nil
         lastSpaceTextTick = 0
@@ -754,25 +837,35 @@ public final class Engine {
 
     private func foregroundChanged(alwaysReset: Bool = false) {
         let prevApp = fgApp
-        syncForegroundFromWorkspace()
+        let prevExternalPid = syncForegroundFromWorkspace()
         LayoutService.refreshOnMain()
         PasswordGuard.forceRefreshOnMain()
         guard alwaysReset || (fgApp != 0 && prevApp != 0 && prevApp != fgApp) else { return }
         bumpInjectionEpoch()
-        // §24.4 п.4: свой UI (поповер/настройки) и возврат фокуса в приложение отката
-        // не разрушают точку отката; переход в ДРУГОЕ внешнее приложение — сбрасывает.
-        let undoPid = currentUndoAppPid()
-        let curApp = fgApp
-        if fgIsOwnApp || (undoPid != 0 && curApp == undoPid) {
-            requestSessionReset(preserveUndo: true)
-        } else {
-            setUndoAppPid(0)
-            requestSessionReset(preserveUndo: false)
-        }
+        handleForegroundTransition(curApp: fgApp, isOwn: fgIsOwnApp, prevExternalPid: prevExternalPid,
+                                   at: Engine.ms())
         notifyStateChanged()
     }
 
-    private func syncForegroundFromWorkspace() {
+    /// Решение о сбросе сессии при смене переднего приложения (main; SelfTest — напрямую).
+    /// §24.4 п.4: свой UI (поповер/настройки) и возврат фокуса в приложение отката
+    /// не разрушают точку отката; переход в ДРУГОЕ внешнее приложение — сбрасывает.
+    /// §25.1 п.6: свой UI и возврат в то же внешнее приложение (`prevExternalPid`)
+    /// сохраняют `ManualSession`; иной внешний переход оценивается в дренаже по `at`.
+    func handleForegroundTransition(curApp: pid_t, isOwn: Bool, prevExternalPid: pid_t, at: TimeInterval) {
+        let undoPid = currentUndoAppPid()
+        let preserveLock = isOwn || (prevExternalPid != 0 && curApp == prevExternalPid)
+        if isOwn || (undoPid != 0 && curApp == undoPid) {
+            requestSessionReset(preserveUndo: true, preserveManualLock: preserveLock, at: at)
+        } else {
+            setUndoAppPid(0)
+            requestSessionReset(preserveUndo: false, preserveManualLock: preserveLock, at: at)
+        }
+    }
+
+    /// Возвращает `prevExternalPid` — pid последнего внешнего приложения ДО перезаписи `_lastExternalPid`.
+    @discardableResult
+    private func syncForegroundFromWorkspace() -> pid_t {
         dispatchPrecondition(condition: .onQueue(.main))
         let front = NSWorkspace.shared.frontmostApplication
         let appPid = front?.processIdentifier ?? 0
@@ -799,6 +892,7 @@ public final class Engine {
             }
         }
         stateLock.lock()
+        let prevExternalPid = _lastExternalPid
         _fgApp = appPid
         _fgProc = name
         _fgExec = exec
@@ -815,6 +909,7 @@ public final class Engine {
         // §24.4 п.4: временный фокус своего UI НЕ сносит AXObserver целевого приложения —
         // при возврате в то же окно и поле точка отката не сбрасывается.
         if !isOwn { installAxObserverOnMain(for: appPid) }
+        return prevExternalPid
     }
 
     /// Подписка на смену активного окна и поля ввода внутри переднего приложения
@@ -895,22 +990,130 @@ public final class Engine {
         axObservedPid = 0
     }
 
-    private func lockAutoSwitch(lang: Int = -1) {
-        if s.lockAutoAfterManualSwitch {
-            autoLocked = true
-            autoLockedAt = Engine.ms()
-            autoLockedLang = lang
-            autoLockedWordsTyped = 0
+    // ------------------------------------------------------------------ ManualSession (§6.3, §25)
+
+    /// Взведение сессионного лока во всех 6 точках ручного/явного переключения
+    /// (`updateForeground`, `switchToLanguageOnTap`, `switchToOtherLayoutOnTap`,
+    /// `undoLastConversionOnTap`, `selPollTickOnMain` → поток тапа, `switchLayoutExplicit` → поток тапа).
+    /// Часы ввода обновляются вместе с `armedAt`: первая буква после долгой паузы лок не снимает.
+    func lockAutoSwitch(now: TimeInterval = Engine.ms()) {
+        guard s.lockAutoAfterManualSwitch else { return }
+        manualSession.arm(now: now)
+        lastInputAt = now
+        pendingEnterCheckGen = nil
+        logLine("manual-session: armed (gen=\(manualSession.generation))")
+    }
+
+    /// Снятие лока (поток тапа или inline без тапа).
+    func unlockManualSession(_ reason: String) {
+        guard manualSession.locked || manualSession.hasTyped else { return }
+        manualSession.reset()
+        pendingEnterCheckGen = nil
+        logLine("auto-unlock: \(reason)")
+    }
+
+    /// SelfTest: детерминированная подмена `PasswordGuard.isSecureFocused` (системный Secure Input
+    /// хоста) в ветке исключений `onKeyDown`. nil — живое значение.
+    var secureFocusOverrideForTesting: Bool?
+    private var secureFocusedNow: Bool { secureFocusOverrideForTesting ?? PasswordGuard.isSecureFocused }
+
+    /// Свой UI OpenSwitcher вне песочницы настроек: ввод там не влияет на сессию внешнего окна.
+    func isInOwnUiOutsideSandbox() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _fgIsOwnApp && !(_uiSettingsActive && _sandboxFocused)
+    }
+
+    /// §25.1 п.3: проверка простоя 40 с и обновление часов ввода на каждом реальном
+    /// не-модификаторном `keyDown` (`F8` сюда не попадает — отсекается раньше).
+    private func manualSessionClockTick(now: TimeInterval) {
+        if manualSession.isIdleExpired(now: now) {
+            let idle = now - max(manualSession.lastInputAt, manualSession.armedAt)
+            manualSession.reset()
+            pendingEnterCheckGen = nil
+            logLine(String(format: "auto-unlock: session idle >=40s (%.0f ms)", idle * 1000))
         }
+        manualSession.lastInputAt = now
+        lastInputAt = now
+    }
+
+    /// Переход `Armed → Typing` (символ набора, пробел/разделитель, `Backspace`, `Shift+Enter`).
+    private func markManualSessionTyped() {
+        if manualSession.locked { manualSession.hasTyped = true }
+    }
+
+    private static func isEnterKey(_ code: Int) -> Bool {
+        code == KeyCodeMap.enter || code == KeyCodeMap.keypadEnter
+    }
+
+    /// Ветка внешнего исключённого приложения / парольного поля (§25.1 п.3, п.5):
+    /// `hasTyped` и голый `Enter` (синхронное снятие лока, без AX-опроса) — кроме своего UI вне песочницы.
+    private func manualSessionKeyInExcludedOrSecure(code: Int, shift: Bool, cmdMods: Bool, backslashYo: Bool) {
+        guard manualSession.locked, !isInOwnUiOutsideSandbox() else { return }
+        if Self.isEnterKey(code) {
+            if cmdMods { return }
+            if shift {
+                markManualSessionTyped()
+            } else if manualSession.hasTyped {
+                unlockManualSession("enter submitted")
+            }
+            return
+        }
+        if cmdMods { return }
+        if KeyCodeMap.isLetterKey(code, allowBackslashYo: backslashYo) || KeyCodeMap.isDigitKey(code) ||
+            KeyCodeMap.isSeparatorKey(code, shift: shift, allowBackslashYo: backslashYo) ||
+            code == KeyCodeMap.backspace {
+            markManualSessionTyped()
+        }
+    }
+
+    /// Обычное поле, голый `Enter` в `Typing` (после `tryConvertWord`): через 80 мс AX-снимок на `main`,
+    /// решение `ManualSession.shouldUnlockAfterEnter` — обратно на потоке тапа с проверкой поколения.
+    private func scheduleEnterUnlockCheck() {
+        let gen = manualSession.generation
+        pendingEnterCheckGen = gen
+        // SelfTest (`installHooks == false`): без живого AX и `main`-таймеров — решение
+        // проверяется напрямую через `completeEnterUnlockCheck(gen:fieldInfo:)`.
+        guard hooksInstalled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self else { return }
+            let info = PasswordGuard.focusedFieldInfo()
+            guard ManualSession.shouldUnlockAfterEnter(fieldInfo: info) else {
+                self.logLine("manual-session: enter kept (multiline '\(info?.role ?? "?")')")
+                return
+            }
+            self.performOnTapThread { [weak self] in
+                self?.completeEnterUnlockCheck(gen: gen, fieldInfo: info)
+            }
+        }
+    }
+
+    /// Завершение отложенной проверки `Enter` на потоке тапа (inline в SelfTest).
+    func completeEnterUnlockCheck(gen: UInt64, fieldInfo: (text: String, role: String)?) {
+        if pendingEnterCheckGen == gen { pendingEnterCheckGen = nil }
+        guard manualSession.locked, manualSession.generation == gen,
+              ManualSession.shouldUnlockAfterEnter(fieldInfo: fieldInfo) else { return }
+        unlockManualSession("enter submitted")
+    }
+
+    /// §5 шаг 3 / §25.1 п.4: изолированные ворота сессионного лока (без `updateForeground`,
+    /// исключений, раскладок и инжекций). `true` — автоконвертации можно продолжать.
+    func checkManualSessionGate(manual: Bool, now: TimeInterval) -> Bool {
+        if manual { return true }
+        guard s.lockAutoAfterManualSwitch, manualSession.locked else { return true }
+        if manualSession.isIdleExpired(now: now) {
+            unlockManualSession("session idle >=40s")
+            return true
+        }
+        logLine("convert skip: locked")
+        return false
     }
 
     private func updateForeground() {
         guard let cur = LayoutService.currentLayout() else { return }
         if let expected = expectedLayoutID, fgApp == expectedApp, cur.id != expected,
            Engine.ms() >= expectGraceUntil {
-            let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
-            let curLang = LanguageTables.langOf(LayoutService.render(cur, probe))
-            lockAutoSwitch(lang: curLang)
+            lockAutoSwitch()
             noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         }
         expectedLayoutID = cur.id
@@ -1274,7 +1477,8 @@ public final class Engine {
 
     // ------------------------------------------------------------------ обработка клавиш
 
-    private func onKeyDown(_ event: CGEvent) -> Bool {
+    /// `now` — явное время события (поток тапа; SelfTest задаёт детерминированно).
+    func onKeyDown(_ event: CGEvent, now: TimeInterval = Engine.ms()) -> Bool {
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
         PasswordGuard.notifyActivity()
 
@@ -1304,7 +1508,7 @@ public final class Engine {
             }
             logLine("================ USER MARK #\(markCount) ================")
             logLine("mark: proc=\(fgProc) buf='\(mBuf)' lastWord='\(mLast)' (\(String(format: "%.1f", Engine.ms() - lastWordAt))s ago)" +
-                " undo=\(undoPending ? "pending ('\(undoText)'\(undoTailBroken ? ", tail broken" : ""))" : "no") locked=\(autoLocked ? 1 : 0)" +
+                " undo=\(undoPending ? "pending ('\(undoText)'\(undoTailBroken ? ", tail broken" : ""))" : "no") locked=\(manualSession.locked ? 1 : 0) typed=\(manualSession.hasTyped ? 1 : 0)" +
                 " tainted=\(wordTainted ? 1 : 0) retroCand=\(mRetro)" +
                 " inFlight=\(inFlightInjections) lastConvert=\(lastConvertInfo)")
             fireInfo("Метка #\(markCount) записана в лог")
@@ -1315,20 +1519,14 @@ public final class Engine {
         let shift = flags.contains(.maskShift)
         let caps = flags.contains(.maskAlphaShift)
         let m = heldMods(event)
-        let now = Engine.ms()
 
         if code == KeyCodeMap.backspace {
             lastBsAt = now
         }
 
+        // §25.1 п.3: сначала простой >= 40 с, затем часы ввода (F8 отсечён выше)
         if !KeyCodeMap.isModifier(code) {
-            if autoLocked && (now - lastInputAt) >= 3.0 {
-                autoLocked = false
-                autoLockedLang = -1
-                autoLockedWordsTyped = 0
-                logLine(String(format: "auto-unlock: session pause %.0f ms", (now - lastInputAt) * 1000))
-            }
-            lastInputAt = now
+            manualSessionClockTick(now: now)
         }
 
         // Cmd+V / Cmd+A / Cmd+X / Cmd+T / Cmd+C / Cmd+W — команды меняют выделение/документ/вкладку: ломаем откат
@@ -1433,7 +1631,10 @@ public final class Engine {
         }
 
         // В исключённых приложениях и полях пароля не вмешиваемся в ввод вовсе
-        if isExcludedHere() || PasswordGuard.isSecureFocused {
+        // (v1.4.1: но ведём фазу ManualSession и синхронно снимаем лок по голому Enter)
+        if isExcludedHere() || secureFocusedNow {
+            manualSessionKeyInExcludedOrSecure(code: code, shift: shift, cmdMods: m.ctrl || m.alt || m.cmd,
+                                               backslashYo: LayoutService.usesBackslashForYo())
             buf.clear()
             wordTainted = false
             gapActive = false
@@ -1455,6 +1656,7 @@ public final class Engine {
                 if undoPending { undoTailBroken = true }
                 return true
             }
+            markManualSessionTyped()
             // '-' или Shift + '-' ('_'): если в начале буфера (-rf, --help) или snake_case -> токен не-слово
             if code == KeyCodeMap.minus {
                 if buf.count == 0 || shift {
@@ -1497,6 +1699,7 @@ public final class Engine {
                 if undoPending { undoTailBroken = true }
                 return true
             }
+            markManualSessionTyped()
             buf.clear()
             wordTainted = true
             autoRejectEligible = false
@@ -1537,6 +1740,7 @@ public final class Engine {
                 if undoPending { undoPending = false; undoTailBroken = true }
                 return true
             }
+            markManualSessionTyped()
             if buf.count == 0 {
                 lastWordSepKey = 0
                 prevSingle = nil
@@ -1563,6 +1767,7 @@ public final class Engine {
         if code == KeyCodeMap.enter || code == KeyCodeMap.keypadEnter {
             let modified = cmdMods || shift
             var converted = false
+            if shift && !cmdMods { markManualSessionTyped() }   // Shift+Enter — перенос строки, лок держится
             let word = buf.snapshot()
             if !word.isEmpty && !modified {
                 lastWord = word
@@ -1573,8 +1778,10 @@ public final class Engine {
             if !modified && code == KeyCodeMap.enter && s.fixOnEnter && !word.isEmpty {
                 converted = tryConvertWord(word, resendKey: KeyCodeMap.enter, resendShift: false, manual: false)
             }
-            if !converted && autoLocked && !word.isEmpty {
-                autoLockedWordsTyped += 1
+            // §25.1 п.5: голый Enter в Typing — строго ПОСЛЕ tryConvertWord (FixOnEnter не трогает
+            // последнее слово сессии), решение — по AX-снимку поля через 80 мс
+            if !shift && !cmdMods && manualSession.locked && manualSession.hasTyped {
+                scheduleEnterUnlockCheck()
             }
             prevSingle = nil
             boundaryClean = true
@@ -1615,6 +1822,7 @@ public final class Engine {
             let modified = cmdMods || shift
             var converted = false
             let bufWas = buf.count
+            if !cmdMods { markManualSessionTyped() }
 
             // Дедуп двойных пробелов
             if code == KeyCodeMap.space && !cmdMods && !s.paused && s.spaceDedupMs > 0 &&
@@ -1656,9 +1864,6 @@ public final class Engine {
                 lastWordApp = fgApp
                 lastWordSepKey = code
                 lastWordSepShift = shift
-                if !converted && autoLocked {
-                    autoLockedWordsTyped += 1
-                }
             } else {
                 lastWordSepKey = 0
             }
@@ -1737,7 +1942,7 @@ public final class Engine {
         return true
     }
 
-    private func onMouseDown(_ event: CGEvent) {
+    func onMouseDown(_ event: CGEvent, now: TimeInterval = Engine.ms()) {
         PasswordGuard.notifyActivity()
         // §24.4 п.4: клик по статус-кнопке/поповеру не ломает точку отката
         let loc = event.location
@@ -1761,6 +1966,10 @@ public final class Engine {
         boundaryClean = true
         autoRejectEligible = false
         if inOwnUi { return }
+        // §25.1 п.6: внешний клик снимает лок в `Typing` или после окна пред-ввода (5 с)
+        if manualSession.shouldUnlockOnExternalTransition(at: now) {
+            unlockManualSession("mouse click")
+        }
         keysSinceUndoPoint += 1
         if undoPending { undoTailBroken = true }
     }
@@ -1902,7 +2111,7 @@ public final class Engine {
         switchLayoutOnMain(target, source: "switch-to-lang")
         verifySwitch(target: target)
         expectLayout(target)
-        lockAutoSwitch(lang: lang)
+        lockAutoSwitch()
         noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: target)
         fireInfo(lang == 0 ? "РУС" : "ENG")
@@ -1924,7 +2133,7 @@ public final class Engine {
         switchLayoutOnMain(other, source: "switch-other")
         verifySwitch(target: other)
         expectLayout(other)
-        lockAutoSwitch(lang: lang)
+        lockAutoSwitch()
         noFlipUntil = max(noFlipUntil, Engine.ms() + 0.45)
         armGap(for: other)
         fireInfo("Раскладка: \(name)")
@@ -1987,6 +2196,8 @@ public final class Engine {
             logLine("convert skip: tainted token (code/digits/path)")
             return false
         }
+        // §5 шаг 3: сессионный лок ManualSession — до updateForeground/isExcludedHere/getLayouts
+        if !checkManualSessionGate(manual: manual, now: Engine.ms()) { return false }
 
         updateForeground()
         if isExcludedHere() { logLine("convert skip: excluded app"); return false }
@@ -2029,43 +2240,6 @@ public final class Engine {
         guard let best = cands.filter({ $0.layoutID != curID && $0.lang >= 0 }).max(by: { $0.score < $1.score }) else {
             logLine("convert skip: no candidate")
             return false
-        }
-
-        // Умный лок после ручного переключения раскладки:
-        // Первое слово после тапа Shift защищено на 100% (пароли, ники, одиночные вставки).
-        // На последующих словах (autoLockedWordsTyped >= 1), если юзер забыл переключиться обратно
-        // и набрал >= 3 букв явного слова другого языка (цель в основном словаре, набранное не в словаре) — снимаем лок.
-        if !manual && s.lockAutoAfterManualSwitch && autoLocked {
-            let elapsed = Engine.ms() - autoLockedAt
-            if elapsed >= 10.0 {
-                autoLocked = false
-                autoLockedLang = -1
-                autoLockedWordsTyped = 0
-                logLine("lock expired (10s)")
-            } else {
-                let bestCore = LanguageTables.lettersOnly(best.text)
-                let curCore = LanguageTables.lettersOnly(cur.text)
-                let curSurfaceOk: Bool
-                if cur.lang == 1 {
-                    curSurfaceOk = Engine.isPlausibleEnSurface(cur.text, curCore)
-                } else {
-                    curSurfaceOk = cur.text == curCore || (cur.text.hasPrefix(curCore) && cur.text.count == curCore.count + 1)
-                }
-                let curInAnyDict = curSurfaceOk && WordDict.has(curCore, cur.lang)
-                let unambiguousForgotSwitch = autoLockedWordsTyped >= 1
-                    && word.count >= 3
-                    && WordDict.hasCore(bestCore, best.lang)
-                    && !curInAnyDict
-                if unambiguousForgotSwitch {
-                    autoLocked = false
-                    autoLockedLang = -1
-                    autoLockedWordsTyped = 0
-                    logLine("auto-unlock: unambiguous wrong-layout word '\(cur.text)' -> '\(best.text)'")
-                } else {
-                    logLine("convert skip: locked")
-                    return false
-                }
-            }
         }
 
         // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
@@ -2673,9 +2847,8 @@ public final class Engine {
         let next = s.clone()
         next.paused.toggle()
         if !next.paused {
-            autoLocked = false
-            autoLockedLang = -1
-            autoLockedWordsTyped = 0
+            // §25.1 п.2: снятие паузы сбрасывает ManualSession строго на потоке тапа (ADR-005)
+            performOnTapThread { [weak self] in self?.unlockManualSession("auto resumed") }
         }
         let paused = next.paused
         stateLock.lock()
@@ -2810,11 +2983,9 @@ public final class Engine {
                 self.lastWordAt = now
                 if restore.hasSuffix(" ") { self.lastSpaceTextTick = now }
                 if let targetL = ul {
-                    let probe = [KeyRec(KeyCodeMap.ansiCode(ofLatin: "a"), false, false)]
-                    let lang = LanguageTables.langOf(LayoutService.render(targetL, probe))
                     self.expectLayout(targetL)
                     self.armGap(for: targetL)
-                    self.lockAutoSwitch(lang: lang)
+                    self.lockAutoSwitch(now: now)
                 }
                 self.inFlightInjections = max(0, self.inFlightInjections - 1)
             }
@@ -3333,7 +3504,7 @@ public final class Engine {
                 guard let self = self else { return }
                 self.expectLayout(target)
                 self.armGap(for: target)
-                self.lockAutoSwitch(lang: targetLang)
+                self.lockAutoSwitch()
             }
         }
 
@@ -3429,6 +3600,27 @@ public final class Engine {
     /// Дождаться всех отложенных записей `ioQueue` (SelfTest — до удаления tmpDir).
     public func flushIoForTesting() {
         ioQueue.sync {}
+    }
+
+    /// SelfTest: прямоугольники своего UI сразу в Quartz-координатах (без `NSScreen`).
+    func setProtectedUiRectsQuartzForTesting(_ rects: [CGRect]) {
+        stateLock.lock()
+        _protectedUiRects = rects
+        stateLock.unlock()
+    }
+
+    /// Детерминированно задать переднее приложение (SelfTest при `installHooks == false`):
+    /// `isOwn == true` — активно собственное окно OpenSwitcher с непустым `_fgProc`.
+    /// `_lastExternal*` не трогает (их задаёт `setLastExternalAppForTesting`).
+    public func setOwnForegroundForTesting(_ isOwn: Bool, proc: String, pid: pid_t = 0) {
+        let p = Engine.normalizeAppKey(proc)
+        stateLock.lock()
+        _fgIsOwnApp = isOwn
+        _fgProc = p
+        _fgExec = p
+        _fgBundle = isOwn ? "com.openswitcher.app" : ""
+        _fgApp = pid
+        stateLock.unlock()
     }
 
     /// Детерминированно задать последнее внешнее приложение (SelfTest при `installHooks == false`).
@@ -3652,7 +3844,7 @@ public final class Engine {
             self.performOnTapThread { [weak self] in
                 guard let self = self else { return }
                 self.expectLayout(target)
-                self.lockAutoSwitch(lang: lang)
+                self.lockAutoSwitch()
                 self.noFlipUntil = max(self.noFlipUntil, Engine.ms() + 0.45)
             }
         }

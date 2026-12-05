@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Автотест детектора (порт SelfTest.cs 1:1): статические карты ЙЦУКЕН/QWERTY,
 /// без хуков и реальных раскладок.
@@ -583,10 +584,346 @@ public enum SelfTest {
             sb += "\(got ? "PASS" : "FAIL"): [ui-api] \(name)\(got ? "" : " !!")\n"
         }
 
+        // ---- v1.4.1 §25.2 п.3: ManualSession (40 с) — детерминированно, без sleep, с явным `now`
+        for (name, got) in manualSessionChecks() {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [manual-session] \(name)\(got ? "" : " !!")\n"
+        }
+
         sb += fails == 0 ? "ALL TESTS PASSED\n" : "\(fails) TEST(S) FAILED\n"
         try? sb.write(toFile: outPath, atomically: true, encoding: .utf8)
         print(sb, terminator: "")
         return fails == 0 ? 0 : 1
+    }
+
+    /// v1.4.1 (§25.2 п.3): набор `[manual-session]` без `sleep` — время задаётся явно (`now`).
+    /// Все `Engine` создаются во временном `SettingsStore.overrideDir` (до конструктора),
+    /// `flushIoForTesting()` — до удаления каталога, прежний `overrideDir` восстанавливается в `defer`.
+    static func manualSessionChecks() -> [(String, Bool)] {
+        var checks: [(String, Bool)] = []
+        let prevOverride = SettingsStore.overrideDir
+        var tmpl = Array((NSTemporaryDirectory() + "os_selftest_ms_XXXXXX").utf8CString)
+        let tmpDirOpt: String? = tmpl.withUnsafeMutableBufferPointer { buf -> String? in
+            guard let base = buf.baseAddress, let p = mkdtemp(base) else { return nil }
+            return String(cString: p)
+        }
+        guard let tmpDir = tmpDirOpt else { return [("mkdtemp временного каталога", false)] }
+        var engines: [Engine] = []
+        do {
+            SettingsStore.overrideDir = tmpDir
+            defer {
+                for e in engines { e.flushIoForTesting() }
+                SettingsStore.overrideDir = prevOverride
+                try? FileManager.default.removeItem(atPath: tmpDir)
+            }
+
+            let extPid: pid_t = 4242
+            func makeEngine(_ configure: (Settings) -> Void = { _ in }) -> Engine {
+                let st = Settings()
+                st.autoConvertOnWordEnd = false   // без tryConvertWord/инжекций: ворота — изолированно
+                st.fixOnEnter = false
+                st.exclusions = "terminal"
+                st.devLog = false
+                configure(st)
+                let e = Engine(st, installHooks: false, manageAutostart: false)
+                e.secureFocusOverrideForTesting = false
+                e.setLastExternalAppForTesting(proc: "")
+                e.setOwnForegroundForTesting(false, proc: "safari", pid: extPid)
+                e.setProtectedUiRectsQuartzForTesting([])
+                engines.append(e)
+                return e
+            }
+            func key(_ code: Int, shift: Bool = false, cmd: Bool = false) -> CGEvent {
+                let ev = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
+                var f: CGEventFlags = []
+                if shift { f.insert(.maskShift) }
+                if cmd { f.insert(.maskCommand) }
+                ev.flags = f
+                return ev
+            }
+            func press(_ e: Engine, _ code: Int, at t: TimeInterval, shift: Bool = false, cmd: Bool = false) {
+                _ = e.onKeyDown(key(code, shift: shift, cmd: cmd), now: t)
+            }
+            func click(_ e: Engine, x: CGFloat, y: CGFloat, at t: TimeInterval) {
+                let ev = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                 mouseCursorPosition: CGPoint(x: x, y: y), mouseButton: .left)!
+                e.onMouseDown(ev, now: t)
+            }
+            let g = KeyCodeMap.ansiCode(ofLatin: "g")
+            let f8 = 0x64, leftArrow = 0x7B
+            func st(_ e: Engine) -> ManualSession { e.manualSession }
+
+            // ---- 1) взведение после длинного простоя обновляет часы ввода
+            do {
+                let e = makeEngine()
+                press(e, g, at: 100)
+                let idleBefore = !st(e).locked
+                e.lockAutoSwitch(now: 200)
+                let gen1 = st(e).generation
+                let armed = st(e).locked && st(e).armedAt == 200 && st(e).lastInputAt == 200 && !st(e).hasTyped
+                press(e, g, at: 200.3)
+                checks.append(("(1) взведение после простоя > 40 с: lastInputAt = now, первая буква не снимает лок (Typing)",
+                               idleBefore && armed && st(e).locked && st(e).hasTyped && st(e).lastInputAt == 200.3))
+                e.lockAutoSwitch(now: 201)
+                checks.append(("(1) повторное взведение: generation += 1, hasTyped = false",
+                               st(e).generation == gen1 &+ 1 && !st(e).hasTyped && st(e).locked))
+            }
+
+            // ---- 2) несколько слов подряд блокируются воротами (в паре с evaluateWord)
+            do {
+                let e = makeEngine()
+                e.lockAutoSwitch(now: 1000)
+                var t = 1000.0
+                var blocked: [Bool] = []
+                let words = ["ghbdtn", "vbh", "ntcn"]
+                for w in words {
+                    for ch in w { t += 0.15; press(e, KeyCodeMap.ansiCode(ofLatin: ch), at: t) }
+                    t += 0.15; press(e, KeyCodeMap.space, at: t)
+                    blocked.append(!e.checkManualSessionGate(manual: false, now: t))
+                }
+                while t < 1012 { t += 1.0; press(e, g, at: t) }
+                t += 0.1; press(e, KeyCodeMap.space, at: t)
+                let after10 = !e.checkManualSessionGate(manual: false, now: t)
+                let manualOk = e.checkManualSessionGate(manual: true, now: t + 0.1) && st(e).locked
+                let wouldConvert = words.allSatisfy { evaluate($0, typedIsRu: false)?.decision.convert == true }
+                checks.append(("(2) 'ghbdtn'/'vbh'/'ntcn' (1-е, 2-е, 3-е слова) — convert skip: locked (evaluateWord без лока конвертирует)",
+                               blocked == [true, true, true] && wouldConvert))
+                checks.append(("(2) > 10 с от взведения при активном наборе — лок держится (нет 10-с потолка)",
+                               after10 && st(e).locked && t - st(e).armedAt > 10))
+                checks.append(("(2) manual: true — ворота не блокируют ручной переворот", manualOk))
+                let off = makeEngine { $0.lockAutoAfterManualSwitch = false }
+                off.lockAutoSwitch(now: 1)
+                checks.append(("(2) LockAutoAfterManualSwitch = 0 — взведения нет, ворота открыты",
+                               !st(off).locked && off.checkManualSessionGate(manual: false, now: 2)))
+            }
+
+            // ---- 3) порог простоя 40 с (35 с держит, 40 с снимает, F8 не продлевает)
+            do {
+                let e = makeEngine()
+                e.lockAutoSwitch(now: 2000)
+                press(e, g, at: 2001)
+                let keep35 = !e.checkManualSessionGate(manual: false, now: 2036) && st(e).locked
+                press(e, f8, at: 2038)
+                let f8NoTick = st(e).lastInputAt == 2001 && st(e).locked
+                let unlock40 = e.checkManualSessionGate(manual: false, now: 2041) && !st(e).locked
+                checks.append(("(3) ворота: пауза 35 с держит лок, 40.0 с — снимает и разрешает автоконвертацию",
+                               keep35 && unlock40))
+                checks.append(("(3) F8 (0x64) не обновляет lastInputAt и не продлевает таймер", f8NoTick))
+
+                let k = makeEngine()
+                k.lockAutoSwitch(now: 3000)
+                press(k, g, at: 3035)
+                let kKeep = st(k).locked
+                press(k, g, at: 3075)
+                checks.append(("(3) keyDown: пауза 35 с сохраняет лок, следующая клавиша через 40.0 с снимает",
+                               kKeep && !st(k).locked && st(k).lastInputAt == 3075))
+            }
+
+            // ---- 4) Armed vs Typing: клики, смена окна/поля, свой UI, стрелки
+            do {
+                let e = makeEngine()
+                e.lockAutoSwitch(now: 4000)
+                click(e, x: 900, y: 900, at: 4002)
+                let armedClickKeeps = st(e).locked
+                click(e, x: 900, y: 900, at: 4006)
+                checks.append(("(4) внешний клик: Armed < 5 с сохраняет, >= 5 с без набора — снимает",
+                               armedClickKeeps && !st(e).locked))
+
+                e.lockAutoSwitch(now: 4100)
+                press(e, leftArrow, at: 4100.5)
+                press(e, KeyCodeMap.esc, at: 4100.6)
+                press(e, KeyCodeMap.tab, at: 4100.7)
+                let navNoTyped = st(e).locked && !st(e).hasTyped
+                press(e, g, at: 4101)
+                e.setProtectedUiRectsQuartzForTesting([CGRect(x: 100, y: 100, width: 400, height: 300)])
+                click(e, x: 200, y: 200, at: 4101.5)
+                let ownClickKeeps = st(e).locked
+                press(e, leftArrow, at: 4101.7)
+                let arrowKeeps = st(e).locked && st(e).hasTyped
+                click(e, x: 900, y: 900, at: 4102)
+                checks.append(("(4) стрелки/Esc/Tab не выставляют hasTyped и не снимают лок", navNoTyped && arrowKeeps))
+                checks.append(("(4) клик внутри окна настроек (_protectedUiRects) сохраняет лок в Typing", ownClickKeeps))
+                checks.append(("(4) внешний клик в Typing (< 5 с) снимает лок", !st(e).locked))
+
+                // отложенный дренаж с временной меткой перехода
+                let f = makeEngine()
+                f.lockAutoSwitch(now: 5000)
+                f.requestSessionReset(at: 5001)
+                f.drainSessionReset()
+                let fArmedKeep = st(f).locked
+                f.requestSessionReset(at: 5003)
+                f.requestSessionReset(at: 5006)
+                f.drainSessionReset()
+                checks.append(("(4) смена поля: Armed < 5 с сохраняет; цепочка до дренажа берёт max(at) >= 5 с — снимает",
+                               fArmedKeep && !st(f).locked))
+                f.lockAutoSwitch(now: 5100)
+                press(f, g, at: 5100.2)
+                f.requestSessionReset(preserveManualLock: true, at: 5100.5)
+                f.drainSessionReset()
+                let preserveKeeps = st(f).locked
+                f.requestSessionReset(preserveManualLock: true, at: 5100.6)
+                f.requestSessionReset(preserveManualLock: false, at: 5100.7)
+                f.drainSessionReset()
+                checks.append(("(4) preserveManualLock объединяется через &&: свой UI держит, внешний переход в Typing снимает",
+                               preserveKeeps && !st(f).locked))
+
+                // переходы переднего приложения: свой UI, возврат в то же окно, другое приложение
+                let h = makeEngine()
+                h.lockAutoSwitch(now: 6000)
+                press(h, g, at: 6000.5)
+                h.setOwnForegroundForTesting(true, proc: "openswitcher", pid: getpid())
+                h.handleForegroundTransition(curApp: getpid(), isOwn: true, prevExternalPid: extPid, at: 6001)
+                h.drainSessionReset()
+                let ownKeeps = st(h).locked
+                h.setOwnForegroundForTesting(false, proc: "safari", pid: extPid)
+                h.handleForegroundTransition(curApp: extPid, isOwn: false, prevExternalPid: extPid, at: 6002)
+                h.drainSessionReset()
+                let backKeeps = st(h).locked
+                h.handleForegroundTransition(curApp: 5555, isOwn: false, prevExternalPid: extPid, at: 6003)
+                h.drainSessionReset()
+                checks.append(("(4) поповер/настройки и возврат в то же внешнее окно сохраняют лок (Typing)",
+                               ownKeeps && backKeeps))
+                checks.append(("(4) переход в другое внешнее приложение в Typing снимает лок", !st(h).locked))
+            }
+
+            // ---- 4) ввод и Enter: внешнее исключение, пароль, свой UI вне песочницы, обычное поле
+            do {
+                let x = makeEngine()
+                x.setOwnForegroundForTesting(false, proc: "terminal", pid: 777)
+                x.lockAutoSwitch(now: 7000)
+                press(x, g, at: 7000.2)
+                let exTyped = st(x).locked && st(x).hasTyped
+                press(x, KeyCodeMap.enter, at: 7000.4, shift: true)
+                let exShiftKeeps = st(x).locked
+                press(x, KeyCodeMap.enter, at: 7000.6)
+                checks.append(("(4) исключённое приложение: буква → Typing, Shift+Enter держит, Enter — синхронное снятие без AX",
+                               exTyped && exShiftKeeps && !st(x).locked && x.pendingEnterCheckGen == nil))
+
+                let pw = makeEngine()
+                pw.secureFocusOverrideForTesting = true
+                pw.lockAutoSwitch(now: 7100)
+                press(pw, KeyCodeMap.enter, at: 7100.1)
+                let pwArmedKeeps = st(pw).locked
+                press(pw, g, at: 7100.2)
+                press(pw, KeyCodeMap.keypadEnter, at: 7100.3)
+                checks.append(("(4) парольное поле: Enter в Armed держит, после набора KeypadEnter снимает синхронно",
+                               pwArmedKeeps && !st(pw).locked && pw.pendingEnterCheckGen == nil))
+
+                let o = makeEngine()
+                o.lockAutoSwitch(now: 7200)
+                o.setOwnForegroundForTesting(true, proc: "openswitcher", pid: getpid())
+                o.uiSettingsActive = true
+                o.sandboxFocused = false
+                let outside = o.isInOwnUiOutsideSandbox()
+                press(o, g, at: 7200.2)
+                let ownNoTyped = st(o).locked && !st(o).hasTyped
+                o.setOwnForegroundForTesting(false, proc: "safari", pid: extPid)
+                press(o, g, at: 7200.4)
+                o.setOwnForegroundForTesting(true, proc: "openswitcher", pid: getpid())
+                press(o, g, at: 7200.5)
+                press(o, KeyCodeMap.enter, at: 7200.6)
+                let ownEnterKeeps = st(o).locked && st(o).hasTyped && o.pendingEnterCheckGen == nil
+                o.sandboxFocused = true
+                let inSandbox = !o.isInOwnUiOutsideSandbox()
+                checks.append(("(4) свой UI вне песочницы: ввод стоп-слова и Enter пропускаются (лок внешнего окна цел)",
+                               outside && ownNoTyped && ownEnterKeeps && inSandbox))
+
+                let n = makeEngine()
+                n.lockAutoSwitch(now: 7300)
+                press(n, KeyCodeMap.enter, at: 7300.1)
+                let armedEnterNoCheck = st(n).locked && n.pendingEnterCheckGen == nil
+                press(n, g, at: 7300.2)
+                press(n, KeyCodeMap.enter, at: 7300.3, shift: true)
+                let shiftEnterKeeps = st(n).locked && st(n).hasTyped && n.pendingEnterCheckGen == nil
+                press(n, KeyCodeMap.enter, at: 7300.4, cmd: true)
+                let cmdEnterNoCheck = n.pendingEnterCheckGen == nil
+                let gen = st(n).generation
+                press(n, KeyCodeMap.enter, at: 7300.5)
+                let deferred = st(n).locked && n.pendingEnterCheckGen == gen
+                n.completeEnterUnlockCheck(gen: gen, fieldInfo: (text: "", role: "AXTextArea"))
+                checks.append(("(4) обычное поле: Shift+Enter/Cmd+Enter держат; голый Enter — отложенная AX-проверка поколения, пустой чат снимает",
+                               armedEnterNoCheck && shiftEnterKeeps && cmdEnterNoCheck && deferred && !st(n).locked))
+
+                n.lockAutoSwitch(now: 7400)
+                press(n, g, at: 7400.1)
+                let gen2 = st(n).generation
+                press(n, KeyCodeMap.enter, at: 7400.2)
+                n.completeEnterUnlockCheck(gen: gen2, fieldInfo: (text: "первый абзац", role: "AXTextArea"))
+                let multilineKeeps = st(n).locked
+                press(n, KeyCodeMap.enter, at: 7400.3)
+                let gen3 = st(n).generation
+                n.lockAutoSwitch(now: 7400.4)
+                n.completeEnterUnlockCheck(gen: gen3, fieldInfo: nil)
+                checks.append(("(4) непустой AXTextArea сохраняет лок; устаревшее поколение не снимает новый лок",
+                               multilineKeeps && st(n).locked && gen3 == gen2 && st(n).generation == gen2 &+ 1))
+
+                let enterMatrix: [((text: String, role: String)?, Bool)] = [
+                    (nil, true),
+                    ((text: "", role: "AXTextArea"), true),
+                    ((text: "  \n", role: "AXWebArea"), true),
+                    ((text: "hi", role: "AXTextField"), true),
+                    ((text: "hi", role: "AXSearchField"), true),
+                    ((text: "hi", role: "AXComboBox"), true),
+                    ((text: "hi", role: "AXTextArea"), false),
+                    ((text: "hi", role: "AXWebArea"), false),
+                ]
+                checks.append(("(4) shouldUnlockAfterEnter: nil/пусто/AXTextField/AXSearchField/AXComboBox → снять; непустой AXTextArea/AXWebArea → держать",
+                               enterMatrix.allSatisfy { ManualSession.shouldUnlockAfterEnter(fieldInfo: $0.0) == $0.1 }))
+            }
+
+            // ---- 4) отключение настройки в apply и снятие паузы в toggleAuto
+            do {
+                let e = makeEngine()
+                e.lockAutoSwitch(now: 8000)
+                press(e, g, at: 8000.1)
+                let off = e.s.clone()
+                off.lockAutoAfterManualSwitch = false
+                e.apply(off)
+                let applyResets = !st(e).locked && !st(e).hasTyped
+                e.lockAutoSwitch(now: 8001)
+                let noArmWhenOff = !st(e).locked
+                let on = e.s.clone()
+                on.lockAutoAfterManualSwitch = true
+                e.apply(on)
+                e.lockAutoSwitch(now: 8002)
+                let rearmed = st(e).locked
+                e.toggleAuto()
+                let paused = e.s.paused
+                e.toggleAuto()
+                checks.append(("(4) apply(LockAutoAfterManualSwitch = 0) немедленно снимает лок (inline без тапа)",
+                               applyResets && noArmWhenOff && rearmed))
+                checks.append(("(4) toggleAuto: снятие паузы немедленно снимает лок", paused && !e.s.paused && !st(e).locked))
+            }
+
+            // ---- 5) миграция defaultsV 14 и карточка внешнего приложения
+            do {
+                let d = Settings()
+                let ini = tmpDir + "/settings.ini"
+                try? "DefaultsV=13\nLockAutoAfterManualSwitch=0\n".write(toFile: ini, atomically: true, encoding: .utf8)
+                let m = SettingsStore.load()
+                let saved = (try? String(contentsOfFile: ini, encoding: .utf8)) ?? ""
+                checks.append(("(5) миграция DefaultsV=13, LockAuto=0 → DefaultsV=14, LockAuto=1 (settings.ini во временном каталоге)",
+                               m.defaultsV == 14 && m.lockAutoAfterManualSwitch
+                                   && saved.contains("DefaultsV=14") && saved.contains("LockAutoAfterManualSwitch=1")))
+                try? "DefaultsV=14\nLockAutoAfterManualSwitch=0\n".write(toFile: ini, atomically: true, encoding: .utf8)
+                let keep = SettingsStore.load()
+                checks.append(("(5) дефолт Settings(): LockAuto = 1, DefaultsV = 14; выбор пользователя в v14 сохраняется",
+                               d.lockAutoAfterManualSwitch && d.defaultsV == 14
+                                   && keep.defaultsV == 14 && !keep.lockAutoAfterManualSwitch))
+
+                let e = makeEngine()
+                e.setLastExternalAppForTesting(proc: "")
+                e.setOwnForegroundForTesting(true, proc: "OpenSwitcher", pid: getpid())
+                let ownEmpty = e.lastExternalAppName.isEmpty && e.lastExternalAppDisplayName.isEmpty
+                e.setOwnForegroundForTesting(false, proc: "Safari", pid: extPid)
+                let extShown = e.lastExternalAppName == "safari" && e.lastExternalAppDisplayName == "safari"
+                checks.append(("(5) setOwnForegroundForTesting: своё окно с непустым _fgProc → пустые lastExternalAppName/DisplayName",
+                               ownEmpty && extShown))
+            }
+        }
+        let cleanOk = SettingsStore.overrideDir == prevOverride && !FileManager.default.fileExists(atPath: tmpDir)
+        checks.append(("overrideDir восстановлен, временный каталог удалён", cleanOk))
+        return checks
     }
 
     /// «--simtest ghbdtn» / «--simtest руддщ»: прогон строки через настоящие установленные раскладки

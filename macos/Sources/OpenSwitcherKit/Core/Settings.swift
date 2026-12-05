@@ -33,7 +33,7 @@ public final class Settings {
     public var hotAutoToggleMods: Int = 0
     public var hotPasteVk: Int = 0x09            // «V» — вставить без форматирования (как в Caramba)
     public var hotPasteMods: Int = HK.CMD | HK.SHIFT
-    public var lockAutoAfterManualSwitch = false
+    public var lockAutoAfterManualSwitch = true
     public var doubleShiftSwitch = true
 
     // --- жесты «как в Caramba»
@@ -52,7 +52,7 @@ public final class Settings {
     public var exclusions = Settings.defaultMacExclusions
     public var pasteConvertApps = "" // устаревшее ini-поле (сохранено для совместимости чтения/записи)
     public var themeMode = 0 // 0 системная / 1 светлая / 2 тёмная
-    public var defaultsV = 13
+    public var defaultsV = 14
 
     public init() {}
 
@@ -114,7 +114,7 @@ public enum SettingsStore {
         guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else {
             // settings.ini нет, но accepted.txt есть — апгрейд с v1.2.x без сохранённых
             // настроек: однократная санитизация (миграция defaultsV 13) и save(s) фиксирует
-            // DefaultsV=13. Чистая установка (нет accepted.txt) — без записи.
+            // текущий DefaultsV. Чистая установка (нет accepted.txt) — без записи.
             if FileManager.default.fileExists(atPath: dir + "/accepted.txt") {
                 Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
                 save(s)
@@ -172,6 +172,13 @@ public enum SettingsStore {
             // с фактическими minWordLen/sensitivity пользователя (§12)
             Engine.sanitizeAcceptedFile(minWordLen: s.minWordLen, sensitivity: s.sensitivity)
             s.defaultsV = 13
+            migrated = true
+        }
+        if s.defaultsV < 14 {
+            // defaultsV 14 (v1.4.1, §6.3/§25.2): сессионный лок ManualSession (40 с) снова
+            // включён по умолчанию — возвращаем флаг, сброшенный миграцией 13
+            s.lockAutoAfterManualSwitch = true
+            s.defaultsV = 14
             migrated = true
         }
         if migrated { save(s) }

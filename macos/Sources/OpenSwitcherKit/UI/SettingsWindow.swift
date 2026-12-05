@@ -281,7 +281,7 @@ struct Sidebar: View {
                 }
             }
             Spacer()
-            Text("Версия 1.4.0")
+            Text("Версия 1.4.1")
                 .font(.system(size: 10.5))
                 .foregroundColor(t.dim)
                 .padding(.horizontal, 10)
@@ -916,7 +916,7 @@ public final class SettingsUiModel: ObservableObject {
 
     @Published var autoConvert = true { didSet { touch() } }
     @Published var fixOnEnter = true { didSet { touch() } }
-    @Published var lockAuto = false { didSet { touch() } }
+    @Published var lockAuto = true { didSet { touch() } }
     @Published var sensIndex = 1 { didSet { touch() } }
     @Published var showPopup = true { didSet { touch() } }
 
@@ -1127,8 +1127,8 @@ struct MainPage: View {
                 ToggleButton(on: model.fixOnEnter) { model.fixOnEnter.toggle() }
             }
             DividerW()
-            Row(title: "Не трогать первое слово после смены языка",
-                sub: "Если вы сами переключили язык, программа не будет с вами спорить") {
+            Row(title: "Не вмешиваться после ручного выбора языка",
+                sub: "После нажатия Shift автозамена ждёт конца сообщения, смены поля или паузы 40 с") {
                 ToggleButton(on: model.lockAuto) { model.lockAuto.toggle() }
             }
             DividerW()

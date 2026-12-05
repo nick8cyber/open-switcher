@@ -65,6 +65,27 @@ public enum PasswordGuard {
         return (text, caret, hasSel)
     }
 
+    /// v1.4.1 (§25.1 п.5): текст и AX-роль фокусного поля для решения после голого `Enter`.
+    /// Значение и роль читаются у одного и того же текстового элемента (`targetEl`), роль —
+    /// с фоллбэком на сам фокусный элемент (`axEl`); таймаут AX — 0.05 с. Только main.
+    /// nil — AX недоступен (нет фокусного элемента).
+    public static func focusedFieldInfo() -> (text: String, role: String)? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let axEl = focusedElementOnMain() else { return nil }
+        if let (targetEl, text) = readTextElementAndValue(axEl) {
+            let role = roleOf(targetEl) ?? roleOf(axEl) ?? ""
+            return (text, role)
+        }
+        return ("", roleOf(axEl) ?? "")
+    }
+
+    private static func roleOf(_ el: AXUIElement) -> String? {
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &role) == .success,
+              let r = role as? String, !r.isEmpty else { return nil }
+        return r
+    }
+
     /// Выделенный текст фокусного элемента (AXSelectedText). nil — атрибут недоступен.
     /// Вызывать только с main.
     public static func selectedText() -> String? {
