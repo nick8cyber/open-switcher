@@ -992,7 +992,7 @@ namespace OpenSwitcher
             List<KeyRec> kHttp = BuildKeys("реезЖ", true);
             List<KeyRec> kHttps = BuildKeys("реезыЖ", true);
             List<KeyRec> kHttpCaps = new List<KeyRec>(kHttp);
-            kHttpCaps[kHttpCaps.Count - 1] = new KeyRec(0xBA, true, true);
+            kHttpCaps[kHttpCaps.Count - 1] = new KeyRec(0xBA, false, true);
             Check(checks, "camel: 'реезЖ' -> 'http:' URL-исключение пропускается",
                   !Engine.IsBlockedByCamelCase(kHttp, 0, "http:", 1));
             Check(checks, "camel: 'реезыЖ' -> 'https:' URL-исключение пропускается",
