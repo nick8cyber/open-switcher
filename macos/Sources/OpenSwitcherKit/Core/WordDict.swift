@@ -37,7 +37,9 @@ public enum WordDict {
         него неё ними мочь могла могло делу деле года году годы лет дело поэтому \
         почему значит кстати давай давайте сколько зато однако либо буквально \
         подожди слушай молодец отлично супер жесть обидно ясно ура поздравляю \
-        удачи здорово страшно интересно ок ой ай эй уж ум ух эх ах ей
+        удачи здорово страшно интересно ок ой ай эй уж ум ух эх ах ей \
+        руб коп тыс млн млрд трлн сек мин мес нед стр рис табл доп обл корп вкл выкл тел \
+        фио инн кпп огрн снилс ндс ндфл усн гост ем во ко ох со
         """
 
     static let enSrc = """
@@ -91,6 +93,10 @@ public enum WordDict {
     /// cur-in-dict, но НЕ имеет права в одиночку пробивать скоринг через dict-over-score.
     static let ruHuge: Set<String> = Make(WordDataHuge.ruHugeAll)
     static let enHuge: Set<String> = Make(WordDataHuge.enHugeAll)
+
+    /// Слой письменного русского языка (WordDataWritten: 1 475 токенов, ADR-003 v1.4.2).
+    /// Подключён СТРОГО только в `has(..., 0)` — НЕ в `hasCore` и НЕ в биграммы `LanguageTables.possibleWord`.
+    static let ruWritten: Set<String> = Make(WordDataWritten.ruWrittenAll)
 
     /// Deny-list мусорных токенов из субтитровых корпусов ('iban' = клавиши «шифт»;
     /// 'gemin' = обрубок 'gemini', ломавший недописанное «пуьшт»; 'сфе' мешало 'cat';
@@ -150,12 +156,12 @@ public enum WordDict {
         return set
     }
 
-    /// Полное членство в словаре (ядро + 35k/20k + 200k/150k Huge).
+    /// Полное членство в словаре (ядро + 35k/20k + 200k/150k Huge + письменный слой RU WordDataWritten).
     public static func has(_ word: String, _ lang: Int) -> Bool {
         if word.isEmpty { return false }
         let w = word.trimmingCharacters(in: .whitespaces).lowercased()
         if w.count < 2 || v3Removed.contains(w) { return false }
-        if lang == 0 { return ru.contains(w) || ruBig.contains(w) || ruHuge.contains(w) }
+        if lang == 0 { return ru.contains(w) || ruBig.contains(w) || ruHuge.contains(w) || ruWritten.contains(w) }
         if lang == 1 { return en.contains(w) || enBig.contains(w) || enHuge.contains(w) }
         return false
     }

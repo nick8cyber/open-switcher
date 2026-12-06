@@ -142,6 +142,61 @@ public enum SelfTest {
             Case("YTN",    ru: false, true,  "P0-A: белый список ('y' не гласная гейта)", expect: "НЕТ"),
             Case("RFR",    ru: false, true,  "P0-A: белый список RU Shift-капса", expect: "КАК"),
             Case("NFR",    ru: false, true,  "P0-A: белый список RU Shift-капса", expect: "ТАК"),
+            // v1.4.2 §26: буквенная длина ядра, физика разделителя, WordDataWritten и twin-surface dict
+            Case("руб",    ru: true,  false, "v1.4.2: ядро 'he' < 3 + RU-ядро 'руб'"),
+            Case("руб",    ru: true,  false, "v1.4.2: 'руб' + Shift+/ (запятая) — защита", sep: KeyCodeMap.slash, sepShift: true),
+            Case("фею",    ru: true,  false, "v1.4.2: ядро 'at' < 3"),
+            Case("vs,",    ru: false, false, "v1.4.2: ядро 'мы' не в белом списке 2-букв"),
+            Case("vs..",   ru: false, false, "v1.4.2: многоточие не надувает длину 'мы'"),
+            Case("vs...",  ru: false, false, "v1.4.2: многоточие не надувает длину 'мы'"),
+            Case("tv,",    ru: false, false, "v1.4.2: 'ем,' — ядро 2, отсекается по below minWordLen"),
+            Case("he,",    ru: false, false, "v1.4.2: EN-слово + запятая защищено"),
+            Case("at.",    ru: false, false, "v1.4.2: EN-слово + точка защищено"),
+            Case("dm.",    ru: false, false, "v1.4.2: 'вью' (ruWritten вне hasCore) отсекается по score"),
+            Case("I'm",    ru: false, false, "v1.4.2: EN-сокращение I'm (en-contraction)"),
+            Case("I'd",    ru: false, false, "v1.4.2: EN-сокращение I'd (en-contraction)"),
+            Case("lf..",   ru: false, true,  "v1.4.2: 2-букв из белого списка + многоточие", expect: "да.."),
+            Case("yt,",    ru: false, true,  "v1.4.2: 2-букв из белого списка + запятая", expect: "не,"),
+            Case("dj",     ru: false, true,  "v1.4.2: 2-букв 'во' добавлено в ruSrc", expect: "во"),
+            Case("dj..",   ru: false, true,  "v1.4.2: 2-букв 'во' + многоточие", expect: "во.."),
+            Case("dj.",    ru: false, true,  "v1.4.2: 'вою' в WordDataWritten (baseDict)", expect: "вою"),
+            Case("lf",     ru: false, true,  "v1.4.2: 2-букв + Shift+2 (RU '\"')", expect: "да", sep: 0x13, sepShift: true),
+            Case("Lf",     ru: false, true,  "v1.4.2: 2-букв + Shift+Space", expect: "Да", sep: KeyCodeMap.space, sepShift: true),
+            Case("руддщб", ru: true,  true,  "v1.4.2: 'руддщб' + пробел -> 'hello,'", expect: "hello,"),
+            Case("руддщб", ru: true,  false, "v1.4.2: двойная пунктуация 'hello,?' запрещена", sep: KeyCodeMap.slash, sepShift: true),
+            Case("руддщб", ru: true,  false, "v1.4.2: двойная пунктуация 'hello,/' запрещена", sep: KeyCodeMap.slash, sepShift: false),
+            Case("ghbdtn,", ru: false, true, "v1.4.2: EN->RU пунктуация + закрывающая RU '\"' (Shift+2)", expect: "привет,", sep: 0x13, sepShift: true),
+            Case("ghbdtn,", ru: false, false, "v1.4.2: EN->RU двойная пунктуация запрещена", sep: KeyCodeMap.slash, sepShift: false),
+            Case("сек",    ru: true,  false, "v1.4.2: ГОСТ-сокращение 'сек' защищено"),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + '/' запрещено", sep: KeyCodeMap.slash),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + Shift+5 (Apple RU ':')", sep: 0x17, sepShift: true),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + Shift+8 (Apple RU ';')", sep: 0x1C, sepShift: true),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + Shift+6 (RUWin ':')", sep: 0x16, sepShift: true),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + Shift+4 (RUWin ';')", sep: 0x15, sepShift: true),
+            Case("сек",    ru: true,  false, "v1.4.2: 'сек' + Shift+7 (RUWin '?')", sep: 0x1A, sepShift: true),
+            Case("црфе",   ru: true,  true,  "v1.4.2: 'црфе' + Shift+/ ('?') -> 'what'", expect: "what", sep: KeyCodeMap.slash, sepShift: true),
+            Case("црфе",   ru: true,  false, "v1.4.2: 'црфе' + Shift+7 (чисто RU '?')", sep: 0x1A, sepShift: true),
+            Case("црфе",   ru: true,  false, "v1.4.2: 'црфе' + голый '/' (чисто RU '.')", sep: KeyCodeMap.slash),
+            Case("реезЖ",  ru: true,  true,  "v1.4.2: URL-исключение 'реезЖ' + '/' -> 'http:'", expect: "http:", sep: KeyCodeMap.slash),
+            Case("реезыЖ", ru: true,  true,  "v1.4.2: URL-исключение 'реезыЖ' + '/' -> 'https:'", expect: "https:", sep: KeyCodeMap.slash),
+            Case("nsc",    ru: false, true,  "v1.4.2: ГОСТ ядро 'тыс'", expect: "тыс"),
+            Case("vky",    ru: false, true,  "v1.4.2: ГОСТ ядро 'млн'", expect: "млн"),
+            Case("vkhl",   ru: false, true,  "v1.4.2: ГОСТ ядро 'млрд'", expect: "млрд"),
+            Case("cnh",    ru: false, true,  "v1.4.2: ГОСТ ядро 'стр'", expect: "стр"),
+            Case("ylc",    ru: false, true,  "v1.4.2: ГОСТ ядро 'ндс'", expect: "ндс"),
+            Case("byy",    ru: false, true,  "v1.4.2: ГОСТ ядро 'инн'", expect: "инн"),
+            Case("abj",    ru: false, true,  "v1.4.2: ГОСТ ядро 'фио'", expect: "фио"),
+            Case("cjpdjy", ru: false, true,  "v1.4.2: WordDataWritten IT 'созвон'", expect: "созвон"),
+            Case("ghjvgn", ru: false, true,  "v1.4.2: WordDataWritten IT 'промпт'", expect: "промпт"),
+            Case(";e.",    ru: false, true,  "v1.4.2: twin-surface dict 'жую'", expect: "жую"),
+            Case(";he",    ru: false, true,  "v1.4.2: twin-surface dict 'жру'", expect: "жру"),
+            Case("h;e",    ru: false, true,  "v1.4.2: twin-surface dict 'ржу'", expect: "ржу"),
+            Case("'he",    ru: false, true,  "v1.4.2: twin-surface dict 'эру'", expect: "эру"),
+            Case(",eh",    ru: false, true,  "v1.4.2: twin-surface dict 'бур'", expect: "бур"),
+            Case("`hi",    ru: false, true,  "v1.4.2: twin-surface dict 'ёрш'", expect: "ёрш"),
+            Case("o`r",    ru: false, true,  "v1.4.2: twin-surface dict 'щёк'", expect: "щёк"),
+            Case("hj.",    ru: false, true,  "v1.4.2: WordDataWritten 'рою'", expect: "рою"),
+            Case("kf.",    ru: false, true,  "v1.4.2: WordDataWritten 'лаю'", expect: "лаю"),
         ]
 
         var sb = ""
@@ -357,6 +412,92 @@ public enum SelfTest {
         for (name, got) in extraChecks {
             if !got { fails += 1 }
             sb += "\(got ? "PASS" : "FAIL"): [p0-p2] \(name)\(got ? "" : " !!")\n"
+        }
+
+        // --- v1.4.2 (§26.4): точные причины отказов, camelCase URL-исключение, физика разделителя, WordDataWritten ---
+        let rIm = evaluate("I'm", typedIsRu: false)?.decision
+        let rId = evaluate("I'd", typedIsRu: false)?.decision
+        let rTv = evaluate("tv,", typedIsRu: false)?.decision
+        let rRub = evaluate("руб", typedIsRu: true)?.decision
+        let rFeu = evaluate("фею", typedIsRu: true)?.decision
+        let rVsComma = evaluate("vs,", typedIsRu: false)?.decision
+        let rVs2 = evaluate("vs..", typedIsRu: false)?.decision
+        let rVs3 = evaluate("vs...", typedIsRu: false)?.decision
+        let rHe = evaluate("he,", typedIsRu: false)?.decision
+        let rAt = evaluate("at.", typedIsRu: false)?.decision
+        let rDm = evaluate("dm.", typedIsRu: false)?.decision
+        let rHelloDouble = evaluate("руддщб", typedIsRu: true, resendKey: KeyCodeMap.slash, resendShift: true)?.decision
+        let rWhatRuQ = evaluate("црфе", typedIsRu: true, resendKey: 0x1A, resendShift: true)?.decision
+        let rWhatRuDot = evaluate("црфе", typedIsRu: true, resendKey: KeyCodeMap.slash, resendShift: false)?.decision
+
+        let v142Checks: [(String, Bool)] = [
+            ("reason: I'm -> en-contraction", rIm?.convert == false && (rIm?.reason.hasPrefix("en-contraction") ?? false)),
+            ("reason: I'd -> en-contraction", rId?.convert == false && (rId?.reason.hasPrefix("en-contraction") ?? false)),
+            ("reason: tv, -> below minWordLen", rTv?.convert == false && (rTv?.reason.hasPrefix("below minWordLen") ?? false)),
+            ("reason: руб -> below minWordLen", rRub?.convert == false && (rRub?.reason.hasPrefix("below minWordLen") ?? false)),
+            ("reason: фею -> below minWordLen", rFeu?.convert == false && (rFeu?.reason.hasPrefix("below minWordLen") ?? false)),
+            ("reason: vs,/vs../vs... -> below minWordLen",
+             rVsComma?.convert == false && (rVsComma?.reason.hasPrefix("below minWordLen") ?? false) &&
+             rVs2?.convert == false && (rVs2?.reason.hasPrefix("below minWordLen") ?? false) &&
+             rVs3?.convert == false && (rVs3?.reason.hasPrefix("below minWordLen") ?? false)),
+            ("reason: he,/at. -> en-word protected",
+             rHe?.convert == false && (rHe?.reason.hasPrefix("en-word protected") ?? false) &&
+             rAt?.convert == false && (rAt?.reason.hasPrefix("en-word protected") ?? false)),
+            ("reason: dm. -> score", rDm?.convert == false && (rDm?.reason.hasPrefix("score") ?? false)),
+            ("reason: руддщб+Shift+/ -> incompatible-sep",
+             rHelloDouble?.convert == false && (rHelloDouble?.reason.hasPrefix("incompatible-sep") ?? false)),
+            ("reason: црфе+Shift+7 / '/' -> incompatible-sep",
+             rWhatRuQ?.convert == false && (rWhatRuQ?.reason.hasPrefix("incompatible-sep") ?? false) &&
+             rWhatRuDot?.convert == false && (rWhatRuDot?.reason.hasPrefix("incompatible-sep") ?? false)),
+            ("camelCase: реезЖ -> http: не блокируется",
+             !Engine.isBlockedByCamelCase(buildKeys("реезЖ", isRu: true), curLang: 0, bestText: "http:", bestLang: 1)),
+            ("camelCase: реезыЖ -> https: не блокируется",
+             !Engine.isBlockedByCamelCase(buildKeys("реезыЖ", isRu: true), curLang: 0, bestText: "https:", bestLang: 1)),
+            ("camelCase: РеЕзЖ блокируется",
+             Engine.isBlockedByCamelCase(buildKeys("РеЕзЖ", isRu: true), curLang: 0, bestText: "HtTp:", bestLang: 1)),
+            ("camelCase: тестЖ блокируется",
+             Engine.isBlockedByCamelCase(buildKeys("тестЖ", isRu: true), curLang: 0, bestText: "ntcn:", bestLang: 1)),
+            ("camelCase: key:val и JoeSnow блокируются",
+             Engine.isBlockedByCamelCase(buildKeys("key:val", isRu: false), curLang: 1, bestText: "лунЖмфд", bestLang: 0) &&
+             Engine.isBlockedByCamelCase(buildKeys("JoeSnow", isRu: false), curLang: 1, bestText: "ОщуЫтщц", bestLang: 0)),
+            ("hasTrailingPunct: знаки и чистые слова",
+             Engine.hasTrailingPunct("hello,") && Engine.hasTrailingPunct("привет.") && Engine.hasTrailingPunct("http:") &&
+             Engine.hasTrailingPunct("да!") && Engine.hasTrailingPunct("what?") && Engine.hasTrailingPunct("да\"") &&
+             !Engine.hasTrailingPunct("") && !Engine.hasTrailingPunct("привет")),
+            ("isPlausibleWordEnd: Apple RU Shift+5/Shift+8 и RUWin Shift+2..7 в RU->EN запрещены",
+             [0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C].allSatisfy {
+                 !Engine.isPlausibleWordEnd(bestText: "what", bestCore: "what", curLang: 0, bestLang: 1, resendKey: $0, resendShift: true)
+             }),
+            ("isPlausibleWordEnd: Shift+2 ('\"') допустим после пунктуации в EN->RU и запрещён в RU->EN",
+             Engine.isPlausibleWordEnd(bestText: "привет,", bestCore: "привет", curLang: 1, bestLang: 0, resendKey: 0x13, resendShift: true) &&
+             !Engine.isPlausibleWordEnd(bestText: "hello,", bestCore: "hello", curLang: 0, bestLang: 1, resendKey: 0x13, resendShift: true)),
+            ("isPlausibleWordEnd: URL http:/https: + '/' разрешён, обычное слово + '/' в RU->EN запрещено",
+             Engine.isPlausibleWordEnd(bestText: "http:", bestCore: "http", curLang: 0, bestLang: 1, resendKey: KeyCodeMap.slash, resendShift: false) &&
+             Engine.isPlausibleWordEnd(bestText: "https:", bestCore: "https", curLang: 0, bestLang: 1, resendKey: KeyCodeMap.slash, resendShift: false) &&
+             !Engine.isPlausibleWordEnd(bestText: "what", bestCore: "what", curLang: 0, bestLang: 1, resendKey: KeyCodeMap.slash, resendShift: false)),
+            ("twoLetterAllowedEnd: Space+Shift, KeypadEnter, Shift+2/5/8",
+             !Engine.twoLetterAllowedEnd(0, false) &&
+             Engine.twoLetterAllowedEnd(KeyCodeMap.space, true) &&
+             Engine.twoLetterAllowedEnd(KeyCodeMap.keypadEnter, false) &&
+             Engine.twoLetterAllowedEnd(0x13, true) &&
+             Engine.twoLetterAllowedEnd(0x17, true) &&
+             Engine.twoLetterAllowedEnd(0x1C, true) &&
+             !Engine.twoLetterAllowedEnd(0x14, true)),
+            ("accepted: 'тщб' не possibleWord RU и отклоняется shouldKeepAcceptedEntry (bestCore < 3)",
+             !LanguageTables.possibleWord("тщб", 0) && !Engine.shouldKeepAcceptedEntry("тщб")),
+            ("WordDict.ruWritten: ровно 1 475 токенов", WordDict.ruWritten.count == 1475),
+            ("WordDict: 'жую' только в has (не в hasCore)", WordDict.has("жую", 0) && !WordDict.hasCore("жую", 0)),
+            ("WordDict: 'вью' и 'созвон' только в has (не в hasCore)",
+             WordDict.has("вью", 0) && !WordDict.hasCore("вью", 0) &&
+             WordDict.has("созвон", 0) && !WordDict.hasCore("созвон", 0)),
+            ("WordDict: 'руб'/'сек'/'ем'/'во'/'ко'/'ох'/'со' в hasCore",
+             ["руб", "сек", "ем", "во", "ко", "ох", "со"].allSatisfy { WordDict.hasCore($0, 0) }),
+            ("WordDict: v3Removed ('дем'/'лни'/'сфе') не возвращаются",
+             !WordDict.has("дем", 0) && !WordDict.has("лни", 0) && !WordDict.has("сфе", 0)),
+        ]
+        for (name, got) in v142Checks {
+            if !got { fails += 1 }
+            sb += "\(got ? "PASS" : "FAIL"): [v1.4.2] \(name)\(got ? "" : " !!")\n"
         }
 
         // ---- Онбординг v1.3.2 (SPEC §23.3 п.1): ровно 6 обязательных проверок.

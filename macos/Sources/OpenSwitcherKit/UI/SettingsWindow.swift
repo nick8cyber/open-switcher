@@ -281,7 +281,7 @@ struct Sidebar: View {
                 }
             }
             Spacer()
-            Text("Версия 1.4.1")
+            Text("Версия 1.4.2")
                 .font(.system(size: 10.5))
                 .foregroundColor(t.dim)
                 .padding(.horizontal, 10)
