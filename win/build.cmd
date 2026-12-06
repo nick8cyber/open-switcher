@@ -40,12 +40,13 @@ rem безусловно), и FAIL-чеки доезжали до релиза �
 rem пишет в лог CI — stdout ловим в файл и печатаем; при провале печатаем и
 rem crash-логи (исключение в чеке пишет os_selftest_crash.log, exit 2)
 OpenSwitcher.exe --selftest "%~dp0selftest_result.txt" > "%~dp0selftest_stdout.txt" 2>&1
+set "SELFTEST_ERR=%errorlevel%"
 type "%~dp0selftest_stdout.txt" 2>nul
-if errorlevel 1 (
-    echo SELFTEST FAILED
+if not "%SELFTEST_ERR%"=="0" (
+    echo SELFTEST FAILED ^(exit %SELFTEST_ERR%^)
     if exist "%~dp0selftest_result.txt" type "%~dp0selftest_result.txt"
     if exist "%~dp0os_selftest_crash.log" type "%~dp0os_selftest_crash.log"
     if exist "%~dp0os_crash.log" type "%~dp0os_crash.log"
-    exit /b 1
+    exit /b %SELFTEST_ERR%
 )
 exit /b 0
