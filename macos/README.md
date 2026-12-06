@@ -8,6 +8,28 @@ Windows-аналога Punto Switcher / Caramba Switcher с открытым и�
 Автоматически исправляет слова, набранные не в той раскладке (Ru ⇄ En), и умеет
 главное — **автоисправление по Enter, как в Punto, с возможностью его отключить**.
 
+## Что нового в 1.4.2
+
+- **Единица длины — буквенное ядро** после раннего разбора хвостовой
+  пунктуации и многоточия (`applyPunctTail`): короткие 2-буквенные по ядру
+  цели (`руб` → `he,`, `фею` → `at.`, `vs,`, `vs..`, `tv,` → `ем,`)
+  отсекаются детерминированно, `I'm`/`I'd` защищены как `en-contraction`,
+  а 2-буквенный белый список поддерживает пунктуацию, `Shift+2` и
+  `Shift+Space` (`lf..` → «да..», `yt,` → «не,», `dj` → «во», `dj..` → «во..»,
+  `dj.` → «вою»). Защита `bestCore >= 3` действует и при записи/санитизации
+  `accepted.txt`.
+- **Физика клавиши-разделителя** (`hasTrailingPunct`, `isPlausibleWordEnd`,
+  `isBlockedByCamelCase`): запрещены двойная пунктуация (кроме закрывающей
+  RU `"` на `Shift+2` в EN→RU) и чисто русские разделители в RU→EN (голый `/`
+  и `Shift+2..8`, включая Apple «Русская» `:` на `Shift+5` и `;` на `Shift+8`),
+  при сохранении URL-исключения `реезЖ` + `/` → `http:/` и `реезыЖ` + `/` →
+  `https:/`.
+- **Слой письменного русского языка (`WordDataWritten`, 1 475 токенов)**,
+  28 базовых ГОСТ-сокращений + 5 двубуквенных слов (`ем во ко ох со`) в
+  `WordDict.ruSrc` и правило `twin-surface dict` (`;e.` → «жую», `;he` →
+  «жру», `h;e` → «ржу», `,eh` → «бур», `` `hi `` → «ёрш», `cjpdjy` →
+  «созвон», `ghjvgn` → «промпт»).
+
 ## Что нового в 1.4.1
 
 - **«Не вмешиваться после ручного выбора языка»** (вкладка «Основное», по
@@ -204,6 +226,11 @@ OpenSwitcher.app/Contents/MacOS/OpenSwitcher --selftest    # автотесты:
   `Enter` через `PasswordGuard.focusedFieldInfo()`, окно настроек в защищённых зонах кликов),
   миграция `defaultsV 14` (`LockAutoAfterManualSwitch = 1`); `--selftest` проверяет
   `ManualSession` детерминированно (`[manual-session]`, явное время, без `sleep`).
+- **1.4.2:** буквенная длина ядра после раннего `applyPunctTail`, физика разделителя
+  (`hasTrailingPunct`, `isPlausibleWordEnd`, URL-исключение `isBlockedByCamelCase`),
+  слой письменного русского языка `WordDataWritten` (1 475 токенов, генератор
+  `tools/build_ru_written_corpus.py --check`), 28 ГОСТ-сокращений + 5 двубуквенных
+  в `ruSrc`, правило `twin-surface dict` и регрессии `[v1.4.2]` в `--selftest`.
 
 ## Осознанные отличия от Windows-версии
 
@@ -232,6 +259,7 @@ macos/Sources/OpenSwitcherKit/
     LanguageTables.swift               LanguageTables.cs — частоты, скоринг, решение
     WordData.swift                     WordData.cs — корпус 55k частотных слов (PossibleWord)
     WordDataHuge.swift                 WordDataHuge.cs — слой членства (200k RU / 150k EN)
+    WordDataWritten.swift              WordDataWritten.cs — слой письменного русского (1 475 токенов)
     WordDict.swift                     WordDict.cs — списки частых слов RU/EN
     PasswordGuard.swift                (встроен в Engine.cs) — защита полей пароля и AX-чтение
     Permissions.swift                  проверка Input Monitoring / Accessibility (TCC)
