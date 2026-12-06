@@ -50,7 +50,10 @@ namespace OpenSwitcher.Core
             "него неё ними мочь могла могло делу деле года году годы лет дело поэтому " +
             "почему значит кстати давай давайте сколько зато однако либо буквально " +
             "подожди слушай молодец отлично супер жесть обидно ясно ура поздравляю " +
-            "удачи здорово страшно интересно ок ой ай эй уж ум ух эх ах ей";
+            "удачи здорово страшно интересно ок ой ай эй уж ум ух эх ах ей " +
+            // v1.4.2 (§26.3, ADR-003): 28 базовых письменных ГОСТ-сокращений + 5 двубуквенных (для ApplyPunctTail / RuTwoLetterAuto)
+            "руб коп тыс млн млрд трлн сек мин мес нед стр рис табл доп обл корп вкл выкл тел " +
+            "фио инн кпп огрн снилс ндс ндфл усн гост ем во ко ох со";
 
         private const string EnSrc =
             "the of and to in is are was were be been being have has had do does did will " +
@@ -116,6 +119,11 @@ namespace OpenSwitcher.Core
         private static readonly HashSet<string> RuHuge = Make(WordDataHuge.RuHugeAll);
         private static readonly HashSet<string> EnHuge = Make(WordDataHuge.EnHugeAll);
 
+        /// <summary>Слой письменного русского языка (WordDataWritten: 1 475 токенов, ADR-003 v1.4.2).
+        /// Подключён СТРОГО в Has(..., 0) — НЕ в HasCore и НЕ в LanguageTables.PossibleWord;
+        /// internal — для проверок в SelfTest.cs без CS0122.</summary>
+        internal static readonly HashSet<string> RuWritten = Make(WordDataWritten.RuWrittenAll);
+
         private static HashSet<string> Make(string src)
         {
             var set = new HashSet<string>(StringComparer.InvariantCultureIgnoreCase);
@@ -167,7 +175,7 @@ namespace OpenSwitcher.Core
             string w = word.Trim().ToLowerInvariant();
             if (w.Length < 2) return false;
             if (V3Removed.Contains(w)) return false;
-            if (lang == 0) return Ru.Contains(w) || RuBig.Contains(w) || RuHuge.Contains(w);
+            if (lang == 0) return Ru.Contains(w) || RuBig.Contains(w) || RuHuge.Contains(w) || RuWritten.Contains(w);
             if (lang == 1) return En.Contains(w) || EnBig.Contains(w) || EnHuge.Contains(w);
             return false;
         }

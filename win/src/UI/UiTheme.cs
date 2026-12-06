@@ -50,7 +50,7 @@ namespace OpenSwitcher.UI
         public static Color Amber;
 
         /// <summary>Версия для подписи в окне настроек.</summary>
-        public const string AppVersion = "1.4.1";
+        public const string AppVersion = "1.4.2";
 
         private const string KeyPersonalize = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 

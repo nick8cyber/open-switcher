@@ -486,6 +486,8 @@ namespace OpenSwitcher
             fails += RunUiApiChecks(sb);
             // v1.4.1 §25.2 п.3: сессионный лок ManualSession (40 с) и миграция DefaultsV 11
             fails += RunManualSessionChecks(sb);
+            // v1.4.2 §26.4: буквенная длина, физика разделителя, WordDataWritten и twin-surface dict
+            fails += RunV142Checks(sb);
 
             sb.AppendLine(fails == 0 ? "ALL TESTS PASSED" : fails + " TEST(S) FAILED");
             try
@@ -978,6 +980,225 @@ namespace OpenSwitcher
             Check(checks, "OverrideDir восстановлен и временный каталог удалён",
                   SettingsStore.OverrideDir == prevOverride && !Directory.Exists(tmpDir));
             return Report(sb, "manual-session", checks);
+        }
+
+        /// <summary>v1.4.2 §26.4: регрессии и модульные проверки всех трёх столпов (буквенная длина,
+        /// физика разделителя, слой WordDataWritten и правило twin-surface dict). Строгий C# 5.</summary>
+        private static int RunV142Checks(StringBuilder sb)
+        {
+            var checks = new List<KeyValuePair<string, bool>>();
+
+            // 1. IsBlockedByCamelCase + URL-исключение
+            List<KeyRec> kHttp = BuildKeys("реезЖ", true);
+            List<KeyRec> kHttps = BuildKeys("реезыЖ", true);
+            List<KeyRec> kHttpCaps = new List<KeyRec>(kHttp);
+            kHttpCaps[kHttpCaps.Count - 1] = new KeyRec(0xBA, true, true);
+            Check(checks, "camel: 'реезЖ' -> 'http:' URL-исключение пропускается",
+                  !Engine.IsBlockedByCamelCase(kHttp, 0, "http:", 1));
+            Check(checks, "camel: 'реезыЖ' -> 'https:' URL-исключение пропускается",
+                  !Engine.IsBlockedByCamelCase(kHttps, 0, "https:", 1));
+            Check(checks, "camel: 'реезЖ' с CapsLock на 'Ж' блокируется",
+                  Engine.IsBlockedByCamelCase(kHttpCaps, 0, "http:", 1));
+            Check(checks, "camel: 'РеЕзЖ' (camelCase в префиксе) блокируется",
+                  Engine.IsBlockedByCamelCase(BuildKeys("РеЕзЖ", true), 0, "Http:", 1));
+            Check(checks, "camel: 'тестЖ' (не http:/https:) блокируется",
+                  Engine.IsBlockedByCamelCase(BuildKeys("тестЖ", true), 0, "ntcn:", 1));
+            Check(checks, "camel: 'key:val' блокируется",
+                  Engine.IsBlockedByCamelCase(BuildKeys("key:val", false), 1, "лунЖмфд", 0));
+            Check(checks, "camel: 'JoeSnow' блокируется",
+                  Engine.IsBlockedByCamelCase(BuildKeys("JoeSnow", false), 1, "ОщуЫтщц", 0));
+
+            // 2. HasTrailingPunct
+            Check(checks, "trailing-punct: ,.;:!?\"' распознаются, чистые буквы/пусто — нет",
+                  Engine.HasTrailingPunct("привет,") && Engine.HasTrailingPunct("hello.") &&
+                  Engine.HasTrailingPunct("http:") && Engine.HasTrailingPunct("да;") &&
+                  Engine.HasTrailingPunct("да!") && Engine.HasTrailingPunct("да?") &&
+                  Engine.HasTrailingPunct("да\"") && Engine.HasTrailingPunct("да'") &&
+                  !Engine.HasTrailingPunct("привет") && !Engine.HasTrailingPunct("") &&
+                  !Engine.HasTrailingPunct(null) && !Engine.HasTrailingPunct("какой-то"));
+
+            // 3. IsPlausibleWordEnd + TwoLetterAllowedEnd
+            Check(checks, "sep: Space (с/без Shift), голый Enter, ')' и 0 всегда допустимы",
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0, false) &&
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0x20, false) &&
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0x20, true) &&
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0x0D, false) &&
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0x30, true));
+            Check(checks, "sep: URL http:/https: + голый '/' в RU -> EN допустим (до HasTrailingPunct)",
+                  Engine.IsPlausibleWordEnd("http:", "http", 0, 1, 0xBF, false) &&
+                  Engine.IsPlausibleWordEnd("https:", "https", 0, 1, 0xBF, false));
+            Check(checks, "sep: двойная пунктуация — только RU '\"' (Shift+2) в EN -> RU",
+                  Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0x32, true) &&
+                  !Engine.IsPlausibleWordEnd("привет,", "привет", 1, 0, 0xBF, true) &&
+                  !Engine.IsPlausibleWordEnd("hello,", "hello", 0, 1, 0x32, true) &&
+                  !Engine.IsPlausibleWordEnd("hello,", "hello", 0, 1, 0xBF, true) &&
+                  !Engine.IsPlausibleWordEnd("hello,", "hello", 0, 1, 0xBF, false));
+            Check(checks, "sep: RU -> EN блокирует голый '/' и Shift+2..8 (включая Shift+5/8), пропускает Shift+'/'",
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0xBF, false) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x32, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x33, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x34, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x35, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x36, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x37, true) &&
+                  !Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0x38, true) &&
+                  Engine.IsPlausibleWordEnd("what", "what", 0, 1, 0xBF, true));
+            Check(checks, "2-let-end: Space(с/без Shift), Enter, '/', Shift+1/2/4/5/6/7/8/0/'/', ,.;'",
+                  !Engine.TwoLetterAllowedEnd(0, false) &&
+                  Engine.TwoLetterAllowedEnd(0x20, false) && Engine.TwoLetterAllowedEnd(0x20, true) &&
+                  Engine.TwoLetterAllowedEnd(0x0D, false) && !Engine.TwoLetterAllowedEnd(0x0D, true) &&
+                  Engine.TwoLetterAllowedEnd(0xBF, false) && Engine.TwoLetterAllowedEnd(0xBF, true) &&
+                  Engine.TwoLetterAllowedEnd(0x31, true) && Engine.TwoLetterAllowedEnd(0x32, true) &&
+                  !Engine.TwoLetterAllowedEnd(0x33, true) && Engine.TwoLetterAllowedEnd(0x34, true) &&
+                  Engine.TwoLetterAllowedEnd(0x35, true) && Engine.TwoLetterAllowedEnd(0x36, true) &&
+                  Engine.TwoLetterAllowedEnd(0x37, true) && Engine.TwoLetterAllowedEnd(0x38, true) &&
+                  Engine.TwoLetterAllowedEnd(0x30, true) &&
+                  Engine.TwoLetterAllowedEnd(0xBC, false) && Engine.TwoLetterAllowedEnd(0xBE, false) &&
+                  Engine.TwoLetterAllowedEnd(0xBA, false) && Engine.TwoLetterAllowedEnd(0xDE, false));
+
+            // 4. Регрессии EvaluateWord: буквенная длина, I'm/I'd, разделители, URL, ГОСТ/IT, twin-surface dict
+            string m;
+            Engine.WordDecision dRubSpace = Evaluate("руб", true, 0x20, false, false, out m);
+            Engine.WordDecision dRubQ = Evaluate("руб", true, 0xBF, true, false, out m);
+            Engine.WordDecision dFeyu = Evaluate("фею", true, 0x20, false, false, out m);
+            Engine.WordDecision dVs1 = Evaluate("vs,", false, 0x20, false, false, out m);
+            Engine.WordDecision dVs2 = Evaluate("vs..", false, 0x20, false, false, out m);
+            Engine.WordDecision dVs3 = Evaluate("vs...", false, 0x20, false, false, out m);
+            Engine.WordDecision dTvComma = Evaluate("tv,", false, 0x20, false, false, out m);
+            Check(checks, "len: 'руб', 'руб'+?, 'фею', 'vs,', 'vs..', 'vs...', 'tv,' -> below MinWordLen",
+                  dRubSpace != null && !dRubSpace.Convert && dRubSpace.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dRubQ != null && !dRubQ.Convert && dRubQ.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dFeyu != null && !dFeyu.Convert && dFeyu.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dVs1 != null && !dVs1.Convert && dVs1.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dVs2 != null && !dVs2.Convert && dVs2.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dVs3 != null && !dVs3.Convert && dVs3.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal) &&
+                  dTvComma != null && !dTvComma.Convert && dTvComma.BestText == "ем," &&
+                  dTvComma.Reason.StartsWith("below MinWordLen", StringComparison.Ordinal));
+
+            Engine.WordDecision dHeComma = Evaluate("he,", false, 0x20, false, false, out m);
+            Engine.WordDecision dAtDot = Evaluate("at.", false, 0x20, false, false, out m);
+            Engine.WordDecision dDmDot = Evaluate("dm.", false, 0x20, false, false, out m);
+            Check(checks, "protect: 'he,'/'at.' -> en-word protected, 'dm.' ('вью') -> score",
+                  dHeComma != null && !dHeComma.Convert && dHeComma.Reason.StartsWith("en-word protected", StringComparison.Ordinal) &&
+                  dAtDot != null && !dAtDot.Convert && dAtDot.Reason.StartsWith("en-word protected", StringComparison.Ordinal) &&
+                  dDmDot != null && !dDmDot.Convert && dDmDot.BestText == "вью" &&
+                  dDmDot.Reason.StartsWith("score", StringComparison.Ordinal));
+
+            Engine.WordDecision dIm = Evaluate("I'm", false, 0x20, false, false, out m);
+            Engine.WordDecision dId = Evaluate("I'd", false, 0x20, false, false, out m);
+            Check(checks, "en-contraction: \"I'm\" и \"I'd\" отклоняются с причиной en-contraction",
+                  dIm != null && !dIm.Convert && dIm.Reason.StartsWith("en-contraction", StringComparison.Ordinal) &&
+                  dId != null && !dId.Convert && dId.Reason.StartsWith("en-contraction", StringComparison.Ordinal));
+
+            Engine.WordDecision dLfDots = Evaluate("lf..", false, 0x20, false, false, out m);
+            Engine.WordDecision dYtComma = Evaluate("yt,", false, 0x20, false, false, out m);
+            Engine.WordDecision dDj = Evaluate("dj", false, 0x20, false, false, out m);
+            Engine.WordDecision dDjDots = Evaluate("dj..", false, 0x20, false, false, out m);
+            Engine.WordDecision dDjDot = Evaluate("dj.", false, 0x20, false, false, out m);
+            Engine.WordDecision dLfQuote = Evaluate("lf", false, 0x32, true, false, out m);
+            Engine.WordDecision dLfShiftSp = Evaluate("Lf", false, 0x20, true, false, out m);
+            Check(checks, "2-let+tail: lf..->да.., yt,->не,, dj->во, dj..->во.., dj.->вою, lf+Shift+2->да, Lf+Shift+Space->Да",
+                  dLfDots != null && dLfDots.Convert && dLfDots.BestText == "да.." &&
+                  dYtComma != null && dYtComma.Convert && dYtComma.BestText == "не," &&
+                  dDj != null && dDj.Convert && dDj.BestText == "во" &&
+                  dDjDots != null && dDjDots.Convert && dDjDots.BestText == "во.." &&
+                  dDjDot != null && dDjDot.Convert && dDjDot.BestText == "вою" &&
+                  dLfQuote != null && dLfQuote.Convert && dLfQuote.BestText == "да" &&
+                  dLfShiftSp != null && dLfShiftSp.Convert && dLfShiftSp.BestText == "Да");
+
+            Engine.WordDecision dHelloCommaSp = Evaluate("руддщб", true, 0x20, false, false, out m);
+            Engine.WordDecision dHelloCommaQ = Evaluate("руддщб", true, 0xBF, true, false, out m);
+            Engine.WordDecision dHelloCommaSl = Evaluate("руддщб", true, 0xBF, false, false, out m);
+            Engine.WordDecision dPrivetQuote = Evaluate("ghbdtn,", false, 0x32, true, false, out m);
+            Engine.WordDecision dSekSl = Evaluate("сек", true, 0xBF, false, false, out m);
+            Engine.WordDecision dSek5 = Evaluate("сек", true, 0x35, true, false, out m);
+            Engine.WordDecision dSek8 = Evaluate("сек", true, 0x38, true, false, out m);
+            Engine.WordDecision dSek6 = Evaluate("сек", true, 0x36, true, false, out m);
+            Engine.WordDecision dSek4 = Evaluate("сек", true, 0x34, true, false, out m);
+            Engine.WordDecision dSek7 = Evaluate("сек", true, 0x37, true, false, out m);
+            Engine.WordDecision dWhatQ = Evaluate("црфе", true, 0xBF, true, false, out m);
+            Engine.WordDecision dWhat7 = Evaluate("црфе", true, 0x37, true, false, out m);
+            Engine.WordDecision dWhatSl = Evaluate("црфе", true, 0xBF, false, false, out m);
+            Engine.WordDecision dHttp = Evaluate("реезЖ", true, 0xBF, false, false, out m);
+            Engine.WordDecision dHttps = Evaluate("реезыЖ", true, 0xBF, false, false, out m);
+            Check(checks, "sep-eval: 'руддщб'+Space->hello,, +? и +/ -> incompatible-sep; 'ghbdtn,'+Shift+2->привет,",
+                  dHelloCommaSp != null && dHelloCommaSp.Convert && dHelloCommaSp.BestText == "hello," &&
+                  dHelloCommaQ != null && !dHelloCommaQ.Convert && dHelloCommaQ.Reason.StartsWith("incompatible-sep", StringComparison.Ordinal) &&
+                  dHelloCommaSl != null && !dHelloCommaSl.Convert && dHelloCommaSl.Reason.StartsWith("incompatible-sep", StringComparison.Ordinal) &&
+                  dPrivetQuote != null && dPrivetQuote.Convert && dPrivetQuote.BestText == "привет,");
+            Check(checks, "sep-eval: 'сек'+(/,Shift+4/5/6/7/8) -> keep; 'црфе'+Shift+'/'->what, +Shift+7/+bare '/' -> incompatible-sep",
+                  dSekSl != null && !dSekSl.Convert && dSek5 != null && !dSek5.Convert &&
+                  dSek8 != null && !dSek8.Convert && dSek6 != null && !dSek6.Convert &&
+                  dSek4 != null && !dSek4.Convert && dSek7 != null && !dSek7.Convert &&
+                  dWhatQ != null && dWhatQ.Convert && dWhatQ.BestText == "what" &&
+                  dWhat7 != null && !dWhat7.Convert && dWhat7.Reason.StartsWith("incompatible-sep", StringComparison.Ordinal) &&
+                  dWhatSl != null && !dWhatSl.Convert && dWhatSl.Reason.StartsWith("incompatible-sep", StringComparison.Ordinal));
+            Check(checks, "url-eval: 'реезЖ'+'/' -> 'http:', 'реезыЖ'+'/' -> 'https:'",
+                  dHttp != null && dHttp.Convert && dHttp.BestText == "http:" &&
+                  dHttps != null && dHttps.Convert && dHttps.BestText == "https:");
+
+            // 5. Нетавтологичный тест accepted.txt ('тщб' -> 'no,')
+            Check(checks, "accepted: !PossibleWord('тщб', 0) && HasCore('no', 1) && !ShouldKeepAcceptedEntry('тщб')",
+                  !LanguageTables.PossibleWord("тщб", 0) && WordDict.HasCore("no", 1) &&
+                  !Engine.ShouldKeepAcceptedEntry("тщб"));
+
+            // 6. Слой WordDataWritten (1475), изоляция Has vs HasCore, 28 ГОСТ + 5 двубуквенных, V3Removed
+            string[] coreAdded = { "руб", "сек", "тыс", "млн", "млрд", "стр", "ндс", "инн", "фио", "гост", "ем", "во", "ко", "ох", "со" };
+            bool allCoreAdded = true;
+            for (int i = 0; i < coreAdded.Length; i++)
+                if (!WordDict.HasCore(coreAdded[i], 0)) { allCoreAdded = false; break; }
+            Check(checks, "dict: WordDict.RuWritten.Count == 1475; 'жую'/'вью'/'созвон'/'промпт' только в Has (не HasCore)",
+                  WordDict.RuWritten.Count == 1475 &&
+                  WordDict.Has("жую", 0) && !WordDict.HasCore("жую", 0) &&
+                  WordDict.Has("вью", 0) && !WordDict.HasCore("вью", 0) &&
+                  WordDict.Has("созвон", 0) && !WordDict.HasCore("созвон", 0) &&
+                  WordDict.Has("промпт", 0) && !WordDict.HasCore("промпт", 0));
+            Check(checks, "dict: ГОСТ-сокращения и 'ем/во/ко/ох/со' в HasCore; 'дем'/'лни'/'сфе' не возвращаются",
+                  allCoreAdded &&
+                  !WordDict.Has("дем", 0) && !WordDict.HasCore("дем", 0) && !WordDict.RuWritten.Contains("дем") &&
+                  !WordDict.Has("лни", 0) && !WordDict.HasCore("лни", 0) && !WordDict.RuWritten.Contains("лни") &&
+                  !WordDict.Has("сфе", 0) && !WordDict.HasCore("сфе", 0) && !WordDict.RuWritten.Contains("сфе"));
+
+            // 7. Конвертации ГОСТ/IT и twin-surface dict / -ю
+            var convPairs = new[]
+            {
+                new[] { "nsc", "тыс" },
+                new[] { "vky", "млн" },
+                new[] { "vkhl", "млрд" },
+                new[] { "cnh", "стр" },
+                new[] { "ylc", "ндс" },
+                new[] { "byy", "инн" },
+                new[] { "abj", "фио" },
+                new[] { "cjpdjy", "созвон" },
+                new[] { "ghjvgn", "промпт" },
+                new[] { ";e.", "жую" },
+                new[] { ";he", "жру" },
+                new[] { "h;e", "ржу" },
+                new[] { "'he", "эру" },
+                new[] { ",eh", "бур" },
+                new[] { "`hi", "ёрш" },
+                new[] { "o`r", "щёк" },
+                new[] { "hj.", "рою" },
+                new[] { "kf.", "лаю" }
+            };
+            bool allConvOk = true;
+            string badConv = "";
+            for (int i = 0; i < convPairs.Length; i++)
+            {
+                Engine.WordDecision dc = Evaluate(convPairs[i][0], false, 0x20, false, false, out m);
+                if (dc == null || !dc.Convert || dc.BestText != convPairs[i][1])
+                {
+                    allConvOk = false;
+                    badConv += convPairs[i][0] + "->" + (dc == null ? "null" : (dc.Convert ? dc.BestText : "keep:" + dc.Reason)) + " ";
+                }
+            }
+            Check(checks, "conv: ГОСТ/IT + twin-surface dict (18 пар: nsc..abj, созвон, промпт, жую..лаю)" +
+                  (allConvOk ? "" : " FAIL: " + badConv), allConvOk);
+
+            // 8. Версия 1.4.2
+            Check(checks, "version: UiTheme.AppVersion == \"1.4.2\"", OpenSwitcher.UI.UiTheme.AppVersion == "1.4.2");
+
+            return Report(sb, "v1.4.2", checks);
         }
 
         private static List<string> ReadLines(string path)

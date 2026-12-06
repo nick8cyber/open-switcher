@@ -1895,6 +1895,27 @@ namespace OpenSwitcher.Core
             return false;
         }
 
+        /// <summary>v1.4.2 (§26.1): защита camelCase/PascalCase с единственным URL-исключением в RU -> EN
+        /// ('реезЖ' -> 'http:', 'реезыЖ' -> 'https:' при хвостовой Shift+; без CapsLock и чистом префиксе).</summary>
+        public static bool IsBlockedByCamelCase(List<KeyRec> word, int curLang, string bestText, int bestLang)
+        {
+            if (!HasCamelCaseTransition(word)) return false;
+            if (curLang == 0 && bestLang == 1 && word != null && word.Count >= 2 && !string.IsNullOrEmpty(bestText))
+            {
+                KeyRec last = word[word.Count - 1];
+                if (last.Vk == 0xBA && last.Shift && !last.Caps)
+                {
+                    string low = bestText.ToLowerInvariant();
+                    if (low == "http:" || low == "https:")
+                    {
+                        List<KeyRec> prefix = word.GetRange(0, word.Count - 1);
+                        if (!HasCamelCaseTransition(prefix)) return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         /// <summary>Аббревиатура ALL_CAPS, набранная с Shift (при выключенном CapsLock), 2..5 латинских клавиш:
         /// 'TV', 'PR', 'UI', 'API', 'SDK', 'VIP' — авто-конвертация их не трогает.</summary>
         public static bool IsAllCapsAcronym(List<KeyRec> keys)
@@ -1950,16 +1971,6 @@ namespace OpenSwitcher.Core
                 return false;
             }
 
-            // Защита camelCase/PascalCase (JoeSnow, OpenSwitcher); ALL_CAPS проверяется ниже после выбора цели (P2-3)
-            if (!manual)
-            {
-                if (HasCamelCaseTransition(word))
-                {
-                    Log("convert skip: camelCase ('" + cur.Text + "')");
-                    return false;
-                }
-            }
-
             string typedLow = cur.Text.ToLowerInvariant();
 
             if (!manual && _rejected.Contains(typedLow))
@@ -1976,6 +1987,13 @@ namespace OpenSwitcher.Core
                 if (best == null || c.Score > best.Score) best = c;
             }
             if (best == null) { Log("convert skip: no candidate"); return false; }
+
+            // шаг 9* (v1.4.2, §26.1): защита camelCase/PascalCase после выбора best ради URL-исключения ('реезЖ' -> 'http:')
+            if (!manual && IsBlockedByCamelCase(word, cur.Lang, best.Text, best.Lang))
+            {
+                Log("convert skip: camelCase ('" + cur.Text + "')");
+                return false;
+            }
 
             // Кулдаун после ручной правки (до оценки слова)
             // v1.3.1: выученное слово (accepted.txt) НЕ пробивает кулдаун после ручного отката/смены
@@ -2180,7 +2198,7 @@ namespace OpenSwitcher.Core
             if (ap <= 0) return false;
             string stem = curText.Substring(0, ap);
             if (LanguageTables.LettersOnly(stem) != stem) return false;
-            return WordDict.Has(stem, 1) || WordDict.Has(curCore, 1);
+            return WordDict.Has(stem, 1) || stem.Equals("i", StringComparison.OrdinalIgnoreCase) || WordDict.Has(curCore, 1);
         }
 
         private static bool HasProductiveRuYuEnding(string core)
@@ -2194,17 +2212,58 @@ namespace OpenSwitcher.Core
             return false;
         }
 
-        /// <summary>Разрешённый разделитель после 2-буквенного слова: пробел/Enter, '!', '?', голый '/'
-        /// (= русская '.': 'lf/' -> «да.»), ')' и '"'.</summary>
-        private static bool TwoLetterAllowedEnd(int resendVk, bool resendShift)
+        /// <summary>v1.4.2 (§26.2): оканчивается ли строка на знак пунктуации ,.;:!?"'.</summary>
+        public static bool HasTrailingPunct(string text)
         {
-            if ((resendVk == 0x20 || resendVk == 0x0D) && !resendShift) return true;
+            if (string.IsNullOrEmpty(text)) return false;
+            return ",.;:!?\"'".IndexOf(text[text.Length - 1]) >= 0;
+        }
+
+        /// <summary>v1.4.2 (§26.2): физическая совместимость клавиши-разделителя с целью и направлением перевода.
+        /// Блокирует двойную пунктуацию (кроме закрывающей RU '"' на Shift+2 в EN -> RU) и чисто русские
+        /// разделители в направлении RU -> EN (голый '/' и Shift+2..8), с URL-исключением http:/https: + '/'.</summary>
+        public static bool IsPlausibleWordEnd(string bestText, string bestCore, int curLang, int bestLang,
+                                              int resendVk, bool resendShift)
+        {
+            if (resendVk == 0 || resendVk == 0x20) return true;
+            if (!resendShift && resendVk == 0x0D) return true;
+            if (resendShift && resendVk == 0x30) return true;
+            // URL-протокол в RU -> EN ('реезЖ' + '/' -> 'http:/', 'реезыЖ' + '/' -> 'https:/') — строго до HasTrailingPunct
+            if (curLang == 0 && bestLang == 1 && !resendShift && resendVk == 0xBF)
+            {
+                string bLow = (bestText ?? "").ToLowerInvariant();
+                if (bLow == "http:" || bLow == "https:") return true;
+            }
+            // Запрет двойной пунктуации при хвостовом знаке цели (допускается только RU '"' на Shift+2 в EN -> RU)
+            if (HasTrailingPunct(bestText))
+            {
+                return curLang == 1 && bestLang == 0 && resendShift && resendVk == 0x32;
+            }
+            // Запрет чисто русских разделителей конца слова в RU -> EN (голый '/' и Shift+2..8)
+            if (curLang == 0 && bestLang == 1)
+            {
+                if (!resendShift && resendVk == 0xBF) return false;
+                if (resendShift && resendVk >= 0x32 && resendVk <= 0x38) return false;
+            }
+            return true;
+        }
+
+        /// <summary>v1.4.2 (§26.1): разрешённый разделитель после 2-буквенного слова без хвостового знака:
+        /// пробел (при любом Shift), голый Enter, голый '/' (= русская '.'), Shift+1/2/4/5/6/7/8/0/'/', и ,.;'.</summary>
+        public static bool TwoLetterAllowedEnd(int resendVk, bool resendShift)
+        {
             if (resendVk == 0) return false;
-            if (resendVk == 0xBF && !resendShift) return true;          // '/' = русская '.'
-            if (resendShift && resendVk == 0x30) return true;           // Shift+0 = ')'
-            return resendVk == 0xBC /* , */ || resendVk == 0xBE /* . */ || resendVk == 0xBA /* ; */ ||
-                   resendVk == 0xDE /* ' (Shift = ") */ ||
-                   (resendShift && (resendVk == 0x31 /* ! */ || resendVk == 0x37 /* ? / & */ || resendVk == 0xBF /* ? */));
+            if (resendVk == 0x20) return true;                          // Space при любом Shift ('Lf' + Shift+Space -> 'Да')
+            if (!resendShift && resendVk == 0x0D) return true;          // голый Enter
+            if (!resendShift && resendVk == 0xBF) return true;          // голый '/' = русская '.'
+            if (resendShift && (resendVk == 0x31 /* ! */ || resendVk == 0x32 /* " */ ||
+                                resendVk == 0x34 /* ; */ || resendVk == 0x35 /* % / : */ ||
+                                resendVk == 0x36 /* : */ || resendVk == 0x37 /* ? / & */ ||
+                                resendVk == 0x38 /* * / ; */ || resendVk == 0x30 /* ) */ ||
+                                resendVk == 0xBF /* ? */))
+                return true;
+            return resendVk == 0xBC /* , */ || resendVk == 0xBE /* . */ ||
+                   resendVk == 0xBA /* ; */ || resendVk == 0xDE /* ' */;
         }
 
         /// <summary>Хвост-двойник и многоточие (v1.3.1, общий для авто- и ручного флипа):
@@ -2264,39 +2323,57 @@ namespace OpenSwitcher.Core
             bool gated = !manual && !acceptedWord;
             int wordCount = word == null ? 0 : word.Count;
 
-            // Порог минимальной длины + закрытый белый список частых 2-буквенных слов
-            if (gated && wordCount < minWordLen)
-            {
-                string bestCore0 = LanguageTables.LettersOnly(inBestText);
-                if (!(wordCount == 2 && wordStartClean && TwoLetterAllowedEnd(resendVk, resendShift) &&
-                      WordDict.IsAllowedTwoLetterAuto(curText, bestCore0, curLang, bestLang)))
-                {
-                    d.Reason = "below MinWordLen ('" + curText + "' -> '" + inBestText + "')";
-                    return d;
-                }
-            }
-
+            // 1. Буквенное ядро набранного
             string curCore = LanguageTables.LettersOnly(curText);
 
-            // EN-сокращения с апострофом ('don't', 'it's', 'can't', 'let's')
+            // 2. EN-сокращения с апострофом ('don't', 'it's', 'can't', 'let's', 'I'm', 'I'd')
             if (gated && curLang == 1 && IsProtectedEnContraction(curText, curCore))
             {
                 d.Reason = "en-contraction ('" + curText + "')";
                 return d;
             }
 
-            // РУ -> EN авто-переворот коротких (<5 букв): ДО 3 букв — всегда нет
-            if (gated && curLang == 0 && bestLang == 1 && wordCount < 5 &&
-                (wordCount < 3 || WordDict.Has(curCore, 0)))
+            // 3. Ранний разбор хвостовой пунктуации и многоточия (v1.4.2, §26.1)
+            if (gated)
             {
-                d.Reason = "ru->en short ('" + curText + "' -> '" + inBestText + "')";
+                d.BestText = ApplyPunctTail(word, curText, curLang, inBestText, bestLang);
+            }
+            string bestText = d.BestText;
+            string bestCore = LanguageTables.LettersOnly(bestText);
+
+            // 4. Порог минимальной длины строго по буквенному ядру цели + 2-буквенный белый список (v1.4.2, §26.1)
+            if (gated && bestCore.Length < minWordLen)
+            {
+                bool endOk = HasTrailingPunct(bestText)
+                    ? IsPlausibleWordEnd(bestText, bestCore, curLang, bestLang, resendVk, resendShift)
+                    : TwoLetterAllowedEnd(resendVk, resendShift);
+                if (!(bestCore.Length == 2 && curCore.Length == 2 && wordStartClean && endOk &&
+                      WordDict.IsAllowedTwoLetterAuto(curCore, bestCore, curLang, bestLang)))
+                {
+                    d.Reason = "below MinWordLen ('" + curText + "' -> '" + bestText + "')";
+                    return d;
+                }
+            }
+
+            // 5. Физическая совместимость клавиши-разделителя (v1.4.2, §26.2)
+            if (gated && !IsPlausibleWordEnd(bestText, bestCore, curLang, bestLang, resendVk, resendShift))
+            {
+                d.Reason = "incompatible-sep ('" + curText + "' -> '" + bestText + "')";
                 return d;
             }
 
-            // РУ -> EN: защищаем ТОЛЬКО реальные слова словаря (Запрет №3: никакого PossibleWord набранного)
+            // 6. РУ -> EN авто-переворот коротких (<5 букв ядра цели): ДО 3 букв — всегда нет (v1.4.2, §26.1)
+            if (gated && curLang == 0 && bestLang == 1 && bestCore.Length < 5 &&
+                (bestCore.Length < 3 || WordDict.Has(curCore, 0)))
+            {
+                d.Reason = "ru->en short ('" + curText + "' -> '" + bestText + "')";
+                return d;
+            }
+
+            // 7. РУ -> EN: защищаем ТОЛЬКО реальные слова словаря (Запрет №3: никакого PossibleWord набранного)
             if (gated && curLang == 0 && bestLang == 1 && WordDict.Has(curCore, 0))
             {
-                d.Reason = "cur is real ru word ('" + curText + "' -> '" + inBestText + "')";
+                d.Reason = "cur is real ru word ('" + curText + "' -> '" + bestText + "')";
                 return d;
             }
 
@@ -2312,19 +2389,17 @@ namespace OpenSwitcher.Core
 
             if (gated)
             {
-                d.BestText = ApplyPunctTail(word, curText, curLang, inBestText, bestLang);
-                string core = LanguageTables.LettersOnly(d.BestText);
                 // Цель: словарь; несловарная «возможная» форма — ТОЛЬКО для русской цели (морфология).
                 // Для английской цели — словарь или словарный сосед (иначе 'мышку' -> 'vsire').
-                bool targetValid = WordDict.Has(core, bestLang) ||
-                                   (bestLang == 0 && core.Length >= 3 && LanguageTables.PossibleWord(core, 0));
+                bool targetValid = WordDict.Has(bestCore, bestLang) ||
+                                   (bestLang == 0 && bestCore.Length >= 3 && LanguageTables.PossibleWord(bestCore, 0));
                 if (!targetValid)
                 {
-                    if (core.Length >= 4 && !curInAnyDict &&
+                    if (bestCore.Length >= 4 && !curInAnyDict &&
                         !(curSurfaceOk && curCore.Length >= 3 && LanguageTables.PossibleWord(curCore, curLang)))
                     {
                         int dist;
-                        d.FuzzyNeighbor = WordDict.DictNeighbor(core, bestLang, 2, out dist);
+                        d.FuzzyNeighbor = WordDict.DictNeighbor(bestCore, bestLang, 2, out dist);
                         if (d.FuzzyNeighbor != null) d.FuzzyDist = dist;
                     }
                     if (d.FuzzyNeighbor == null)
@@ -2336,7 +2411,6 @@ namespace OpenSwitcher.Core
                 }
             }
 
-            string bestText = d.BestText;
             // форма цели (§5.11): только буквы, буквы + ОДИН знак в конце или многоточие
             if (!manual && !TargetShapeOk(bestText))
             {
@@ -2344,7 +2418,6 @@ namespace OpenSwitcher.Core
                 return d;
             }
 
-            string bestCore = LanguageTables.LettersOnly(bestText);
             double bestScoreEff = bestText == inBestText ? bestScore : LanguageTables.Score(bestCore, bestLang);
 
             bool pass = LanguageTables.ShouldConvert(curText, curLang, curScore,
@@ -2422,13 +2495,24 @@ namespace OpenSwitcher.Core
                 d.Notes.Add("convert: dict-over-score ('" + curText + "' -> '" + bestText + "')");
             }
 
-            // Huge dict-over-score (350k WordDataHuge): цель от 4 букв в словаре, набранное — ни в одном
+            // Huge dict-over-score (350k WordDataHuge / WordDataWritten): цель от 4 букв в словаре, набранное — ни в одном
             // словаре, у цели есть гласная и разумный скор по чистому ядру ('сфддифсл' -> 'callback')
             if (!pass && !acceptedWord && bestCore.Length >= 4 && WordDict.Has(bestCore, bestLang) && !curInAnyDict &&
                 LanguageTables.HasVowel(bestCore, bestLang) && bestScoreEff >= -0.75 && bestScoreEff >= curScore - 0.15)
             {
                 pass = true;
                 d.Notes.Add("convert: huge dict-over-score ('" + curText + "' -> '" + bestText + "')");
+            }
+
+            // twin-surface dict (v1.4.2, §26.3): знак-двойник в начале/середине искажает curScore
+            // (';e.' -> 'жую', ';he' -> 'жру', 'h;e' -> 'ржу', ''he' -> 'эру', ',eh' -> 'бур', '`hi' -> 'ёрш', 'o`r' -> 'щёк');
+            // валидные EN-поверхности с хвостом ('dm.', 'he,', 'at.', 'her,') имеют curSurfaceOk == true и сюда не попадают
+            if (!pass && !acceptedWord && curLang == 1 && bestLang == 0 && !curSurfaceOk &&
+                bestText == bestCore && bestCore.Length >= 3 &&
+                WordDict.Has(bestCore, 0) && LanguageTables.HasVowel(bestCore, 0))
+            {
+                pass = true;
+                d.Notes.Add("convert: twin-surface dict ('" + curText + "' -> '" + bestText + "')");
             }
 
             // ЗНАК-ДВОЙНИК ВНУТРИ НАБРАННОГО ('buhf.cm': '.' — это «ю» в RU)
@@ -2582,7 +2666,7 @@ namespace OpenSwitcher.Core
             if (!TargetShapeOk(bestText)) return false;
             string bestCore = LanguageTables.LettersOnly(bestText);
             if (LanguageTables.LangOf(bestCore) != bestLang) return false;
-            if (curLang == 0 && (LanguageTables.PossibleWord(w, 0) || !WordDict.HasCore(bestCore, 1))) return false;
+            if (curLang == 0 && (bestCore.Length < 3 || LanguageTables.PossibleWord(w, 0) || !WordDict.HasCore(bestCore, 1))) return false;
             List<KeyRec> keys = KeysOfText(w, curLang == 0);
             if (keys.Count != w.Length) return false;
             WordDecision d = EvaluateWord(keys, w, curLang, LanguageTables.Score(w, curLang),
@@ -2974,10 +3058,10 @@ namespace OpenSwitcher.Core
                 FireInfo("Отменено: " + rejectedFlip + " · больше не исправлять");
             }
 
-            // самообучение безопасное + P2-5 защита RU->EN в RememberAccepted
+            // самообучение безопасное + P2-5/v1.4.2 защита RU->EN в RememberAccepted (минимум 3 буквы цели)
             string toCore = LanguageTables.LettersOnly(targetText);
             bool canLearnAccepted = (cur.Lang == 1) ||
-                (!LanguageTables.PossibleWord(cur.Text, 0) && WordDict.HasCore(toCore, 1));
+                (toCore.Length >= 3 && !LanguageTables.PossibleWord(cur.Text, 0) && WordDict.HasCore(toCore, 1));
             if (!instantAutoReject && canLearnAccepted && cur.Text.Length >= 2 && cur.Text == LanguageTables.LettersOnly(cur.Text) &&
                 !WordDict.Has(cur.Text, cur.Lang))
             {
@@ -3282,9 +3366,9 @@ namespace OpenSwitcher.Core
                 _selResendVk = 0;
             }
 
-            // самообучение (Ctrl+Space / Break-flip): P2-5 защита RU->EN в RememberAccepted
+            // самообучение (Ctrl+Space / Break-flip): P2-5/v1.4.2 защита RU->EN в RememberAccepted (минимум 3 буквы цели)
             string convCore = LanguageTables.LettersOnly(converted);
-            bool canLearnSel = (lang == 1) || (!LanguageTables.PossibleWord(text, 0) && WordDict.HasCore(convCore, 1));
+            bool canLearnSel = (lang == 1) || (convCore.Length >= 3 && !LanguageTables.PossibleWord(text, 0) && WordDict.HasCore(convCore, 1));
             if (_selFromFixWord && canLearnSel && text.Length >= S.MinWordLen && text.Length <= 24 &&
                 text == LanguageTables.LettersOnly(text) && !WordDict.Has(text, lang))
             {
