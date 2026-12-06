@@ -239,12 +239,21 @@ function try_convert(word_keys, sep_vk, sep_shift, manual):
   8. acceptedWord = word.lower() в accepted (только не manual)
   9. best = reading(word) с макс. скором среди ДРУГИХ раскладок
      С ОПРЕДЕЛЁННЫМ языком
+  9*. защита camelCase/PascalCase (`isBlockedByCamelCase` / `IsBlockedByCamelCase`, v1.4.2):
+     если `!manual && isBlockedByCamelCase(word, curLang: cur.lang, bestText: best.text, bestLang: best.lang)`
+     → skip (`camelCase`), где `isBlockedByCamelCase` возвращает `true` при
+     `hasCamelCaseTransition(word)`, КРОМЕ единственного URL-исключения в `RU → EN`:
+     `curLang == 0 && bestLang == 1`, последняя клавиша `word.last` — `Shift + semicolon`
+     (`0x29` macOS / `0xBA` Windows, `shift == true && !caps`), `bestText.lowercased()`
+     равен `"http:"` или `"https:"`, а префикс `word.dropLast()` НЕ имеет camelCase
+     ('реезЖ'→'http:' и 'реезыЖ'→'https:' пропускаются в `evaluateWord`; 'РеЕзЖ',
+     'тестЖ', 'key:val', 'JoeSnow' блокируются).
   ВСЕ ворота 8а–16 — чистая детерминированная функция
   Engine.evaluateWord / Engine.EvaluateWord (v1.3.1, дополнена в v1.4.2, одна
   для движка и тестов); кулдаун, лок, learned-списки и инжекция остаются снаружи.
   8а. EN-сокращения с апострофом ('s 't 'm 'd 're 've 'll при чисто буквенной
-     основе: don't, it's, can't, let's) — основа или ядро ∈ словарь EN → skip
-     (`en-contraction`).
+     основе: don't, it's, can't, let's, I'm, I'd) — основа ∈ словарь EN (или
+     `stem.lowercased() == "i"`) или ядро ∈ словарь EN → skip (`en-contraction`).
   8б. ранний разбор хвоста-двойника и многоточия (`applyPunctTail` / `ApplyPunctTail`,
      общий с force-flip) при `gated == true`:
      - EN→RU '..'/'...': основа без точек ∈ словарь или possible_word (len ≥ 3)
@@ -261,23 +270,27 @@ function try_convert(word_keys, sep_vk, sep_shift, manual):
      `bestCore.count == 2 && curCore.count == 2 && wordStartClean && endOk &&
      WordDict.isAllowedTwoLetterAuto(curText: curCore, bestCore: bestCore, ...)`,
      где `endOk = hasTrailingPunct(bestText) ? isPlausibleWordEnd(...) : twoLetterAllowedEnd(...)`
-     ('lf/' → «да.», 'lf..' → «да..», 'yt,' → «не,»; при этом 2-буквенные по ядру
-     'руб'→'he,', 'фею'→'at.', 'vs,', 'vs..', 'vs...', 'tv,' отсекаются по
-     `bestCore.count < minWordLen`, 'he,' и 'at.' — в `en-word protected`,
+     ('lf/' → «да.», 'lf..' → «да..», 'yt,' → «не,», 'dj' → «во», 'dj..' → «во..»,
+     'lf'+Shift+2 → «да», 'Lf'+Shift+Space → «Да»; 2-буквенные по ядру
+     'руб'→'he,', 'фею'→'at.', 'vs,', 'vs..', 'vs...', 'tv,'→'ем,' отсекаются по
+     `bestCore.count < minWordLen` / `below MinWordLen`, 'he,' и 'at.' — в `en-word protected`,
      а 'dm.' — по `score`).
   8г. физическая совместимость клавиши-разделителя (`isPlausibleWordEnd` /
      `IsPlausibleWordEnd`, v1.4.2) → при отказе `incompatible-sep`:
+     - безусловно разрешены `resendKey == 0`, `Space` (при любом Shift), голый `Enter` и `)`;
+     - исключение URL при `RU → EN`: 'реезЖ' + '/' → 'http:/' и 'реезыЖ' + '/' → 'https:/'
+       (проверяется ДО `hasTrailingPunct`, так как `http:` оканчивается на `:`);
      - при `hasTrailingPunct(bestText)` (конец на `,.;:!?"'`) допускается ТОЛЬКО
-       закрывающая RU `"` (`Shift+2`: `0x13`/`0x32`) при `EN → RU` (если нажат любой другой
-       знак кроме `resendKey == 0 / Space / голый Enter / )` → блок двойной пунктуации вроде 'руб,'→'he,?' или 'руддщб,'→'hello,?');
-     - исключение URL при `RU → EN`: 'реезЖ' + '/' → 'http:/' и 'реезыЖ' + '/' → 'https:/';
+       закрывающая RU `"` (`Shift+2`: `0x13`/`0x32`) при `EN → RU` (иначе блок двойной
+       пунктуации вроде 'руб,'→'he,?' или 'руддщб,'→'hello,?');
      - в `RU → EN` запрещены чисто русские знаки конца слова: голый '/' (`0x2C`/`0xBF` = точка RU)
-       и `Shift` + `2/3/4/6/7` (`" № ; : ?` → `@ # $ ^ &`, клавиши `0x13,0x14,0x15,0x16,0x1A`
-       на macOS / `0x32,0x33,0x34,0x36,0x37` на Windows), тогда как `Shift+/` ('црфе?'→'what?') допустим.
+       и `Shift` + `2/3/4/5/6/7/8` (`0x13,0x14,0x15,0x17,0x16,0x1A,0x1C` на macOS /
+       `0x32..0x38` на Windows — покрывает и `RussianWin` `" № ; : ?`, и Apple `Russian` `:` на `Shift+5`, `;` на `Shift+8`),
+       тогда как `Shift+/` ('црфе?'→'what?') допустим.
   9а. РУ->EN короткие слова СТРОГО по буквенному ядру (`bestCore.count < 5 &&
      (bestCore.count < 3 || WordDict.has(curCore, 0))`) → skip (`ru->en short`).
   9б. РУ->EN: набранное ∈ словарь RU (`WordDict.has(curCore, 0)`: ядро с 28 ГОСТ-сокращениями +
-     35k + 200k Huge + письменный слой `WordDataWritten` 1 475 токенов) → skip
+     5 двубуквенными `ем во ко ох со` + 35k + 200k Huge + письменный слой `WordDataWritten` 1 475 токенов) → skip
      (81ae150 + mac 8ab1180 + v1.4.2). `possibleWord` набранного здесь ЗАПРЕЩЁН
      (Запрет №3; v1.3.1 убрал его на macOS и Windows — 'еру'→the, 'руддщ'→hello).
      Ложные 'мышку'→'vsire' отсекает шаг 11 (EN-цель только словарная).
@@ -1004,8 +1017,8 @@ EN-прочтение не должно быть в защищённом спи�
 (`in on to no so it is at by or of as an am we he me my us if up do go be hi ok oh ah
 eh yo vs id ip os ui ux qa ai pr hr js ts py sh db ci cd vm ml dl cv tv pc io re cc uk`).
 Оба списка совпадают 1-в-1 в `WordDict.swift` и `WordDict.cs`; дополнительно с v1.4.2 в
-`ruSrc`/`RuSrc` входят 28 письменных ГОСТ-сокращений (§26), а `shouldKeepAcceptedEntry` /
-`ShouldKeepAcceptedEntry` отклоняет `curLang == 0 && bestCore.count < 3`.
+`ruSrc`/`RuSrc` входят 28 письменных ГОСТ-сокращений и 5 двубуквенных слов `ем во ко ох со` (§26),
+а `shouldKeepAcceptedEntry` / `ShouldKeepAcceptedEntry` и живое обучение `canLearnAccepted` отклоняют `curLang == 0 && bestCore.count < 3`.
 
 ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs`,
 `DefaultsV`, `Paused`) переживают мгновенное автосохранение из окна настроек (`autosaveSettings` / `AutoSave`
@@ -1132,9 +1145,9 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 44. (v1.4.1) Завершение сессии до 40 с (§25): в фазе `Armed` (`!autoLockedHasTyped && < 5 с`) внешний клик и смена окна/поля сохраняют лок; в фазе `Typing` (`autoLockedHasTyped == true`) внешний клик мышью, переход в другое внешнее окно/поле или отправка по голому `Enter` (macOS — через 80 мс по `PasswordGuard.focusedFieldInfo()`: пустое поле / `AXTextField`/`AXSearchField`/`AXComboBox` / `nil` → снять, непустое `AXTextArea`/`AXWebArea` → сохранить; Windows — голый `Enter` снимает) снимают лок; `Shift+Enter`, стрелки редактирования внутри поля и визит в собственный UI OpenSwitcher с возвратом в то же внешнее окно сохраняют лок.
 45. (v1.4.1) `LockAutoAfterManualSwitch = true` по умолчанию и миграция `defaultsV < 14` (macOS) / `DefaultsV < 11` (Windows); отключение флага в `apply`/`Apply` немедленно сбрасывает лок; подпись строки в настройках («Основное»): `Не вмешиваться после ручного выбора языка` / `После нажатия Shift автозамена ждёт конца сообщения, смены поля или паузы 40 с` (§25).
 46. (v1.4.1) Версия `1.4.1` в `macos/build.sh` (`CFBundleShortVersionString`), `SettingsWindow.swift` и `win/src/UI/UiTheme.cs` (`AppVersion`, рисуется в `win/src/UI/Controls.cs`); детерминированные тесты `ManualSession` + миграции в `SelfTest.swift` и `SelfTest.cs` (строгий C# 5); синхронизация `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `ADR-005` (§25).
-47. (v1.4.2) Единица длины — буквенное ядро `bestCore` после раннего `applyPunctTail` / `ApplyPunctTail` (§26): 2-буквенные по ядру цели (`руб`→`he,`, `фею`→`at.`, `vs,`, `vs..`, `vs...`, `tv,`) отсекаются по `bestCore.count < minWordLen` (и `ru->en short`), тогда как `he,` и `at.` защищены через `en-word protected`, а `dm.` (`bestCore` = `"вью"` из `WordDataWritten` вне `hasCore`, `bestCore.count == 3`) отсекается по `score`; для белого списка `isAllowedTwoLetterAuto(curText: curCore, bestCore: bestCore, ...)` проверяются `bestCore.count == 2 && curCore.count == 2 && wordStartClean && endOk` (`lf..` → «да..», `yt,` → «не,»); `shouldKeepAcceptedEntry` / `ShouldKeepAcceptedEntry` дополнительно отклоняет `curLang == 0 && bestCore.count < 3`.
-48. (v1.4.2) Физика разделителя `hasTrailingPunct` / `HasTrailingPunct` + `isPlausibleWordEnd` / `IsPlausibleWordEnd` (§26): запрет двойной пунктуации при оканчивании `bestText` на `,.;:!?"'` (кроме закрывающей RU `"` на `Shift+2` `0x13`/`0x32` в `EN→RU`: `руддщб` + пробел → `hello,`, `руддщб` + `Shift+/` → keep, `руддщб` + `/` → keep, `руб` + `Shift+/` → keep); запрет чисто русских разделителей в `RU→EN` (голый `/` `0x2C`/`0xBF` и `Shift+2/3/4/6/7`: `сек` + `/`, `:`, `;`, `?` → keep; `црфе` + `Shift+/` → `what`, `црфе` + `Shift+7` / `/` → keep; URL `реезЖ` + `/` → `http:`, `реезыЖ` + `/` → `https:`).
-49. (v1.4.2) Слой письменного русского языка `WordDataWritten` (`1 475` токенов 1:1 Swift/C#, генератор `tools/build_ru_written_corpus.py --check`, 0 коллизий с `en | enBig`) подключён строго в `WordDict.has(..., 0)` / `WordDict.Has(..., 0)` (НЕ в `hasCore`/`HasCore` и НЕ в `possibleWord`/`PossibleWord`), плюс 28 базовых письменных сокращений в `WordDict.ruSrc`/`RuSrc` (`руб`, `сек`, `тыс`, `млн`, `млрд`, `стр`, `ндс`, `инн`, `фио`, `гост` и др. защищают русский ввод и конвертируют `nsc` → `тыс`, `vky` → `млн`, `vkhl` → `млрд`, `cnh` → `стр`, `ylc` → `ндс`, `byy` → `инн`, `abj` → `фио`, `cjpdjy` → `созвон`, `ghjvgn` → `промпт`).
+47. (v1.4.2) Единица длины — буквенное ядро `bestCore` после раннего `applyPunctTail` / `ApplyPunctTail` (§26): 2-буквенные по ядру цели (`руб`→`he,`, `фею`→`at.`, `vs,`, `vs..`, `vs...`, `tv,`→`ем,`) отсекаются по `bestCore.count < minWordLen` (`below minWordLen` на macOS / `below MinWordLen` на Windows) и `ru->en short`, тогда как `he,` и `at.` защищены через `en-word protected`, а `dm.` (`bestCore` = `"вью"` из `WordDataWritten` вне `hasCore`, `bestCore.count == 3`) отсекается по `score`; для белого списка `isAllowedTwoLetterAuto(curText: curCore, bestCore: bestCore, ...)` проверяются `bestCore.count == 2 && curCore.count == 2 && wordStartClean && endOk` (`lf..` → «да..», `yt,` → «не,», `dj` → «во», `dj..` → «во..», `lf` + `Shift+2` → «да», `Lf` + `Shift+Space` → «Да»); `isProtectedEnContraction` / `IsProtectedEnContraction` учитывает `"i"` (`I'm`, `I'd`); защита `bestCore.count >= 3` при `curLang == 0` действует и в `shouldKeepAcceptedEntry` (`тщб` → `false`), и при живой записи `accepted.txt` в `forceConvertWord` / `selPollTickOnMain` (`ForceConvertWord` / `SelPollTick`).
+48. (v1.4.2) Физика разделителя `hasTrailingPunct` / `HasTrailingPunct`, `isPlausibleWordEnd` / `IsPlausibleWordEnd`, `twoLetterAllowedEnd` / `TwoLetterAllowedEnd` и `isBlockedByCamelCase` / `IsBlockedByCamelCase` (§26): запрет двойной пунктуации при оканчивании `bestText` на `,.;:!?"'` (кроме закрывающей RU `"` на `Shift+2` `0x13`/`0x32` в `EN→RU`: `руддщб` + пробел → `hello,`, `руддщб` + `Shift+/` → keep, `руддщб` + `/` → keep, `руб` + `Shift+/` → keep); запрет чисто русских разделителей в `RU→EN` (голый `/` `0x2C`/`0xBF` и `Shift+2/3/4/5/6/7/8` — `0x13,0x14,0x15,0x17,0x16,0x1A,0x1C` / `0x32..0x38`: `сек` + `/`, `:`, `;`, `?` → keep; `црфе` + `Shift+/` → `what`, `црфе` + `Shift+7` / `/` → keep; URL `реезЖ` + `/` → `http:`, `реезыЖ` + `/` → `https:` обходит `camelCase` только для хвостового `Shift+semicolon`).
+49. (v1.4.2) Слой письменного русского языка `WordDataWritten` (`1 475` токенов 1:1 Swift/C#, `internal static let ruWritten` / `internal static readonly HashSet<string> RuWritten`, генератор `tools/build_ru_written_corpus.py --check`, 0 коллизий с `en | enBig`) подключён строго в `WordDict.has(..., 0)` / `WordDict.Has(..., 0)` (НЕ в `hasCore`/`HasCore` и НЕ в `possibleWord`/`PossibleWord`), плюс 28 базовых письменных сокращений и 5 двубуквенных (`ем во ко ох со`) в `WordDict.ruSrc`/`RuSrc` (`руб`, `сек`, `тыс`, `млн`, `млрд`, `стр`, `ндс`, `инн`, `фио`, `гост` и др. защищают русский ввод и конвертируют `nsc` → `тыс`, `vky` → `млн`, `vkhl` → `млрд`, `cnh` → `стр`, `ylc` → `ндс`, `byy` → `инн`, `abj` → `фио`, `cjpdjy` → `созвон`, `ghjvgn` → `промпт`).
 50. (v1.4.2) Правило `twin-surface dict` сразу после `Huge dict-over-score` и после проверок `isAllCapsAcronym`, `isDomainOrFileName`, `en-word protected`, `en compound word` (§26): при `!curSurfaceOk && bestText == bestCore && bestCore.count >= 3 && WordDict.has(bestCore, 0) && LanguageTables.hasVowel(bestCore, 0)` в направлении `EN→RU` слово конвертируется (`;e.` → `жую`, `;he` → `жру`, `h;e` → `ржу`, `'he` → `эру`, `,eh` → `бур`, `` `hi `` → `ёрш`, `` o`r `` → `щёк`, `hj.` → `рою`, `dj.` → `вою`, `kf.` → `лаю`), не затрагивая валидные EN-поверхности с хвостом (`dm.`, `he,`, `at.`, `her,`).
 51. (v1.4.2) Версия `1.4.2` в `macos/build.sh` (`CFBundleShortVersionString`), `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` (`Версия 1.4.2`) и `win/src/UI/UiTheme.cs` (`AppVersion = "1.4.2"`, рисуется в `win/src/UI/Controls.cs`); регрессионные и модульные проверки `v1.4.2` в `SelfTest.swift` и `SelfTest.cs` (строгий C# 5); синхронизация `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md` и `docs/adr/ADR-003-dictionary-layers.md`.
 
@@ -1539,22 +1552,30 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 
 Ревизия `1.4.2` (синхронно macOS Swift и Windows строгий C# 5) устраняет три системных дефекта, выявленных живым сбоем `«руб,» → «he,?»`:
 
-### 26.1. Единица длины — буквенное ядро после раннего `applyPunctTail` (`Engine.swift` / `Engine.cs`)
+### 26.1. Единица длины — буквенное ядро после раннего `applyPunctTail` и ворота `Engine` (`Engine.swift` / `Engine.cs`)
+
+В `tryConvertWord` / `TryConvertWord` проверку camelCase перенести **после** выбора `best` (перед `noFlipUntil` / `evaluateWord`) и вызывать чистый статический метод `Engine.isBlockedByCamelCase(_ word: [KeyRec], curLang: Int, bestText: String, bestLang: Int) -> Bool` (`Engine.IsBlockedByCamelCase(List<KeyRec> word, int curLang, string bestText, int bestLang)`):
+- если `!hasCamelCaseTransition(word)` → `false`;
+- URL-исключение: если `curLang == 0 && bestLang == 1`, последняя клавиша `word.last` — `Shift + semicolon` (`KeyCodeMap.semicolon` `0x29` на macOS / `0xBA` на Windows, `shift == true && !caps`), `bestText.lowercased()` равен `"http:"` или `"https:"`, и префикс без последней клавиши не имеет camelCase (`!hasCamelCaseTransition(prefix)`) → `false`;
+- иначе → `true` (`РеЕзЖ`, `тестЖ`, `key:val`, `JoeSnow` блокируются).
 
 В `Engine.evaluateWord` (`macos/Sources/OpenSwitcherKit/Core/Engine.swift`) и `Engine.EvaluateWord` (`win/src/Core/Engine.cs`) фиксируется строгий порядок первых ворот:
 
 1. Вычислить `curCore = LanguageTables.lettersOnly(curText)` (`LettersOnly(curText)`).
-2. **`en-contraction` (`don't`, `it's`, `can't`, `let's`, `I'm`):** при `gated && curLang == 1 && isProtectedEnContraction(curText, curCore)` → отказ `"en-contraction ('\(curText)')"`.
+2. **`en-contraction` (`don't`, `it's`, `can't`, `let's`, `I'm`, `I'd`):** при `gated && curLang == 1 && isProtectedEnContraction(curText, curCore)` → отказ `"en-contraction ('\(curText)')"`, где `isProtectedEnContraction` / `IsProtectedEnContraction` проверяет `WordDict.has(stem, 1) || stem.lowercased() == "i" || WordDict.has(curCore, 1)` (в C#: `WordDict.Has(stem, 1) || stem.Equals("i", StringComparison.OrdinalIgnoreCase) || WordDict.Has(curCore, 1)`).
 3. **Ранний разбор хвостовой пунктуации и многоточия (`applyPunctTail` / `ApplyPunctTail`):** при `gated == true` сразу вычислить `d.bestText = applyPunctTail(word, curText: curText, curLang: curLang, bestText: inBestText, bestLang: bestLang)`, зафиксировать `bestText = d.bestText` и `bestCore = LanguageTables.lettersOnly(bestText)` (`LettersOnly(bestText)`). Второй вызов `applyPunctTail` / `ApplyPunctTail` ниже удаляется, а блок `targetValid` использует вычисленный `bestCore`.
 4. **Порог минимальной длины строго по буквенному ядру цели (`bestCore.count < minWordLen`):**
    - При `gated && bestCore.count < minWordLen` разрешить проход **только** для закрытого белого списка 2-буквенных слов (`bestCore.count == 2 && curCore.count == 2 && wordStartClean && endOk && WordDict.isAllowedTwoLetterAuto(curText: curCore, bestCore: bestCore, curLang: curLang, bestLang: bestLang)`), где:
-     - если `hasTrailingPunct(bestText)` истинно (`lf..` → «да..», `yt,` → «не,`), `endOk = isPlausibleWordEnd(...)`;
+     - если `hasTrailingPunct(bestText)` истинно (`lf..` → «да..», `yt,` → «не,», `dj..` → «во..»), `endOk = isPlausibleWordEnd(...)`;
      - иначе `endOk = twoLetterAllowedEnd(resendKey, resendShift)`.
-   - В остальных случаях отказ `"below minWordLen ('\(curText)' -> '\(bestText)')"`. Тем самым 2-буквенные по ядру `руб` (`"he,"`, ядро 2), `фею` (`"at."`, ядро 2), `vs,`, `vs..`, `vs...`, `tv,` детерминированно отсекаются как `below minWordLen` (`he,` и `at.` при наборе в EN дополнительно защищены через `en-word protected`, а `dm.` → `"вью"` отсекается по `score`, поскольку `curSurfaceOk == true` и `"вью"` входит только в `ruWritten`), а `lf..` → `да..` и `yt,` → `не,` проходят.
+   - `twoLetterAllowedEnd` / `TwoLetterAllowedEnd` обновляется для цифровых и пробельных разделителей: `resendKey == 0` → `false`; `Space` (`0x31` / `0x20`) при **любом** `resendShift` → `true`; голый `Enter` (`!resendShift && (0x24 || 0x4C)` macOS / `!resendShift && 0x0D` Windows) → `true`; голый `/` (`!resendShift && 0x2C` / `0xBF`) → `true`; `resendShift` с клавишами `1, 2, 4, 5, 6, 7, 8, 0, /` (`0x12, 0x13, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x1D, 0x2C` на macOS; `0x31, 0x32, 0x34, 0x35, 0x36, 0x37, 0x38, 0x30, 0xBF` на Windows) → `true`; также сохранены `comma / period / semicolon / quote` (`0x2B, 0x2F, 0x29, 0x27` / `0xBC, 0xBE, 0xBA, 0xDE`).
+   - В остальных случаях отказ `"below minWordLen ('\(curText)' -> '\(bestText)')"`, на Windows `"below MinWordLen ('" + curText + "' -> '" + bestText + "')"`. Тем самым 2-буквенные по ядру `руб` (`"he,"`, ядро 2), `фею` (`"at."`, ядро 2), `vs,`, `vs..`, `vs...`, `tv,` (`"ем,"`, ядро 2) детерминированно отсекаются как `below minWordLen` / `below MinWordLen` (`he,` и `at.` при наборе в EN дополнительно защищены через `en-word protected`, `dm.` → `"вью"` отсекается по `score`), а `lf..` → `да..`, `yt,` → `не,`, `dj` → `во`, `dj..` → `во..`, `dj.` → `вою` (учёт `baseDict == true` в `applyPunctTail`) проходят.
 5. **Физическая совместимость разделителя:** при `gated && !isPlausibleWordEnd(...)` → отказ `"incompatible-sep ('\(curText)' -> '\(bestText)')"`.
 6. **Короткие слова `RU → EN` по длине ядра цели:** при `gated && curLang == 0 && bestLang == 1 && bestCore.count < 5 && (bestCore.count < 3 || WordDict.has(curCore, 0))` → отказ `"ru->en short ('\(curText)' -> '\(bestText)')"`.
 7. **Защита реальных русских слов `RU → EN`:** при `gated && curLang == 0 && bestLang == 1 && WordDict.has(curCore, 0)` → отказ с `bestText`.
-8. **Санитизация `accepted.txt` (`shouldKeepAcceptedEntry` / `ShouldKeepAcceptedEntry`):** при `curLang == 0` дополнительно отклонять записи с `bestCore.count < 3` (`bestCore.Length < 3`).
+8. **Санитизация и живая запись `accepted.txt`:**
+   - В `shouldKeepAcceptedEntry` / `ShouldKeepAcceptedEntry` при `curLang == 0` дополнительно отклонять записи с `bestCore.count < 3` (`bestCore.Length < 3`).
+   - Во всех живых точках обучения (`forceConvertWord` → `toCore.count >= 3`, `selPollTickOnMain` → `convCore.count >= 3` в `Engine.swift`; `ForceConvertWord` → `toCore.Length >= 3`, `SelPollTick` → `convCore.Length >= 3` в `Engine.cs`) требовать минимум 3 буквы цели при `lang == 0`, чтобы 3-буквенные слова с суффиксным знаком (`"тщб"` → `"no,"`) не попадали в `accepted.txt` в обход ворот.
 
 ### 26.2. Физика клавиши-разделителя (`hasTrailingPunct`, `isPlausibleWordEnd` / `HasTrailingPunct`, `IsPlausibleWordEnd`)
 
@@ -1564,21 +1585,27 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
   1. `resendKey == 0` или `Space` (`0x31` macOS / `0x20` Windows, при любом `resendShift`) → `true`.
   2. Голый `Enter` (`!resendShift && (0x24 || 0x4C)` macOS / `!resendShift && 0x0D` Windows) → `true`.
   3. Закрывающая скобка `)` (`resendShift && 0x1D` macOS / `resendShift && 0x30` Windows) → `true`.
-  4. Протокол URL при `curLang == 0 && bestLang == 1 && !resendShift && slashKey` (`0x2C` / `0xBF`) и `bestText.lowercased()` в `{"http:", "https:"}` → `true` (`реезЖ` + `/` → `http:`, `реезыЖ` + `/` → `https:`).
+  4. Протокол URL при `curLang == 0 && bestLang == 1 && !resendShift && slashKey` (`0x2C` / `0xBF`) и `bestText.lowercased()` в `{"http:", "https:"}` → `true` (`реезЖ` + `/` → `http:`, `реезыЖ` + `/` → `https:`). Выполняется строго до проверки `hasTrailingPunct`.
   5. **Запрет двойной пунктуации при `hasTrailingPunct(bestText) == true`:** допускается только закрывающая русская кавычка `"` в направлении `EN → RU` (`curLang == 1 && bestLang == 0 && resendShift && key2`, где `key2` — `0x13` macOS / `0x32` Windows); всё остальное (`руддщб` + `Shift+/` → `hello,?`, `руддщб` + `/`, `руб` + `Shift+/`, `he,` + `Shift+/`) → **`false`**.
   6. **Запрет чисто русских разделителей в `RU → EN` (`curLang == 0 && bestLang == 1`):**
      - голый `/` (`0x2C` / `0xBF`) → `false`;
-     - `resendShift` с клавишами `0x13, 0x14, 0x15, 0x16, 0x1A` (macOS) / `0x32, 0x33, 0x34, 0x36, 0x37` (Windows) (`2, 3, 4, 6, 7` = `" № ; : ?`) → `false` (`сек` + `/`, `:`, `;`, `?` и `црфе` + `Shift+7` / `/` отклоняются; `црфе` + `Shift+/` = `what?` проходит).
+     - `resendShift` с клавишами цифрового ряда `2, 3, 4, 5, 6, 7, 8`:
+       - macOS: `0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C` → `false`;
+       - Windows: `0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38` → `false`;
+       покрывает обе русские раскладки (`RussianWin`: `" № ; : ?` и Apple `Russian`: `:` на `Shift+5`, `;` на `Shift+8`); `сек` + `/`, `Shift+5`, `Shift+8`, `Shift+6`, `Shift+4`, `Shift+7` и `црфе` + `Shift+7` / `/` отклоняются; `црфе` + `Shift+/` = `what?` проходит.
   7. В остальных случаях → `true`.
 
-### 26.3. Слой письменного русского языка (`WordDataWritten`), 28 ГОСТ-сокращений и `twin-surface dict`
+### 26.3. Слой письменного русского языка (`WordDataWritten`), 33 слова в `ruSrc` и `twin-surface dict`
 
-1. **Генератор и сгенерированный слой (`ADR-003`):**
-   - Воспроизводимый генератор `tools/build_ru_written_corpus.py` с офлайн-проверкой `--check`.
-   - Сгенерированные файлы `macos/Sources/OpenSwitcherKit/Core/WordDataWritten.swift` (`WordDataWritten.ruWrittenAll`) и `win/src/Core/WordDataWritten.cs` (`WordDataWritten.RuWrittenAll`) содержат **1 475** идентичных токенов (3-буквенные словоформы А. А. Зализняка с частотным фильтром OpenSubtitles `>= 5` и `-аю/-яю/-ею/-ию/-ою/-ую/-ью/-лю/-рю/-ню`, письменные сокращения ГОСТ Р 7.0.12-2011 и письменная IT/деловая лексика) с **0** чисто буквенных коллизий против `(en | enBig) - v3Removed`.
+1. **Воспроизводимый генератор и порядок поставки (`ADR-003`):**
+   - Воспроизводимый генератор `tools/build_ru_written_corpus.py` с офлайн-проверкой паритета и коллизий `--check`. Закрытый перечень всех 176 ручных токенов `WRITTEN_EXTRA`, 28 `GOST_CORE_ABBREVS` + 5 двубуквенных (`ем во ко ох со`) и точные правила фильтрации корпусов зафиксированы в `ADR-003` «Обновление 1.4.2».
+   - Сгенерированные файлы `macos/Sources/OpenSwitcherKit/Core/WordDataWritten.swift` (`WordDataWritten.ruWrittenAll`) и `win/src/Core/WordDataWritten.cs` (`WordDataWritten.RuWrittenAll`) содержат **1 475** идентичных токенов с **0** коллизий против `(en | enBig) - v3Removed`; при поставке волнам оба файла происходят от одного прогона генератора и верифицируются командой `python3 tools/build_ru_written_corpus.py --check`.
 2. **Подключение в `WordDict.swift` и `WordDict.cs`:**
-   - В `ruSrc` / `RuSrc` добавлены **28** базовых письменных сокращений: `руб коп тыс млн млрд трлн сек мин мес нед стр рис табл доп обл корп вкл выкл тел фио инн кпп огрн снилс ндс ндфл усн гост`.
-   - Добавлен набор `WordDict.ruWritten = Make(WordDataWritten.ruWrittenAll)` / `WordDict.RuWritten = Make(WordDataWritten.RuWrittenAll)` и подключён **строго** в `WordDict.has(..., 0)` / `WordDict.Has(..., 0)` (запрещено добавлять `ruWritten` в `hasCore`/`HasCore` и `LanguageTables.possibleWord`/`PossibleWord`).
+   - В `ruSrc` / `RuSrc` добавлены **28** базовых письменных сокращений (`руб коп тыс млн млрд трлн сек мин мес нед стр рис табл доп обл корп вкл выкл тел фио инн кпп огрн снилс ндс ндфл усн гост`) и **5** двубуквенных русских слов, нужных для `applyPunctTail` / `ruTwoLetterAuto`: **`ем во ко ох со`**.
+   - Добавлен набор с видимостью `internal` (доступен из `SelfTest.cs` в той же сборке без `CS0122`):
+     - `WordDict.swift`: `static let ruWritten: Set<String> = Make(WordDataWritten.ruWrittenAll)` (`internal` по умолчанию);
+     - `WordDict.cs`: `internal static readonly HashSet<string> RuWritten = Make(WordDataWritten.RuWrittenAll);`.
+   - Набор подключён **строго** в `WordDict.has(..., 0)` / `WordDict.Has(..., 0)` (запрещено добавлять `ruWritten` в `hasCore`/`HasCore` и `LanguageTables.possibleWord`/`PossibleWord`).
 3. **Правило `twin-surface dict` (`Engine.swift` / `Engine.cs`):**
    - Размещается сразу после `Huge dict-over-score` (и строго после `isAllCapsAcronym`, `isDomainOrFileName`, `en-word protected`, `en compound word`):
      `!pass && !acceptedWord && curLang == 1 && bestLang == 0 && !curSurfaceOk && bestText == bestCore && bestCore.count >= 3 && WordDict.has(bestCore, 0) && LanguageTables.hasVowel(bestCore, 0)` → `pass = true`, заметка `"convert: twin-surface dict ('\(curText)' -> '\(bestText)')"`.
@@ -1587,5 +1614,5 @@ ini-only ключи (`PasteConvertApps`, `MinWordLen`, `SpaceDedupMs`, `TapMinMs
 ### 26.4. Версия `1.4.2`, `SelfTest` и документация
 
 - Версия `1.4.2` в `macos/build.sh` (`CFBundleShortVersionString`), `macos/Sources/OpenSwitcherKit/UI/SettingsWindow.swift` (`Версия 1.4.2`), `win/src/UI/UiTheme.cs` (`AppVersion = "1.4.2"`, рисуется в `win/src/UI/Controls.cs`).
-- В `SelfTest.swift` и `SelfTest.cs` (строгий C# 5) добавляются регрессии всех трёх столпов и модульные проверки `hasTrailingPunct`, `isPlausibleWordEnd`, `shouldKeepAcceptedEntry("руж") == false`, `WordDict.has` vs `WordDict.hasCore` (`WordDict.ruWritten.count == 1475`, `"жую"` только в `has`, `"руб"`/`"сек"` в `hasCore`, `"дем"`/`"лни"`/`"сфе"` не возвращаются).
+- В `SelfTest.swift` и `SelfTest.cs` (строгий C# 5) добавляются регрессии всех трёх столпов и модульные проверки: `isBlockedByCamelCase` (`реезЖ`→`http:`, `реезыЖ`→`https:`, `РеЕзЖ`, `тестЖ`, `key:val`, `JoeSnow`), `hasTrailingPunct`, `isPlausibleWordEnd` (включая `Shift+5`/`Shift+8` на Apple «Русская», `Shift+2` `"` в `EN→RU`, `lf`+`Shift+2` → `да`, `Lf`+`Shift+Space` → `Да`), отказ `"I'm"` / `"I'd"` с причиной `en-contraction`, `'tv,'` с причиной `below minWordLen` / `below MinWordLen`, `dj`→`во`, `dj..`→`во..`, `dj.`→`вою`, нетавтологичный `!LanguageTables.possibleWord("тщб", 0) && !Engine.shouldKeepAcceptedEntry("тщб")`, и `WordDict.has` vs `WordDict.hasCore` (`WordDict.ruWritten.count == 1475`, `"жую"` только в `has`, `"руб"`/`"сек"`/`"ем"`/`"во"` в `hasCore`, `"дем"`/`"лни"`/`"сфе"` не возвращаются).
 - Синхронизированы `README.md`, `macos/README.md`, `win/README.md`, `docs/SPEC.md`, `docs/adr/ADR-003-dictionary-layers.md`.
